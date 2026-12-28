@@ -158,6 +158,7 @@ describe("对照最终上下文预览与实际工具返回", () => {
       port: 0,
       stateDir,
       publicBaseUrl: null,
+      systemLocale: "zh-CN",
       prompter: options.prompter ?? new MockPrompter(),
       runtimeEnvironment,
       toolchainProbe,

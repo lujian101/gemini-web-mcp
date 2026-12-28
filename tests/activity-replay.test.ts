@@ -290,6 +290,7 @@ describe("按真实活动回放一次操作的判定过程", () => {
       stateDir,
       configPath,
       publicBaseUrl: null,
+      systemLocale: "zh-CN",
       prompter,
       defaultGlobalRoot: path.join(stateDir, "empty-skills"),
       mcpBridgeOptions: { discoveryHomeDir: discoveryDir, discoveryAppDataDir: discoveryDir },

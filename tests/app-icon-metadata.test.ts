@@ -24,6 +24,7 @@ describe("Connector icon & metadata discovery", () => {
       stateDir: tmpDir,
       port: 0,
       autoDetectTailscale: false,
+      systemLocale: "zh-CN",
       prompter: { requestApproval: async () => "deny" },
     });
     await hub.start();

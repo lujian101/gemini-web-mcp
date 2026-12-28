@@ -163,6 +163,7 @@ describe("文件写入与局部编辑工具", () => {
       port: 0,
       stateDir,
       publicBaseUrl: null,
+      systemLocale: "zh-CN",
       prompter,
       defaultGlobalRoot: path.join(stateDir, "empty-global-skills"),
       log: logEvents ? (event) => void logEvents.push(event) : () => undefined,

@@ -515,6 +515,7 @@ describe("按实际执行程序探测并选择环境字段", () => {
       log: () => undefined,
     });
     hubs.push(hub);
+    await hub.probeRuntimeEnvironment();
     const baseUrl = `http://127.0.0.1:${await hub.start()}`;
     const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
 

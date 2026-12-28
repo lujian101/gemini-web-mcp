@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.32.3] - 2026-12-28
+
+### Added
+
+- Bilingual sanitized showcase screenshots for **Skill Library** (`docs/images/skills-{en,zh}.png`) and **MCP Bridge** (`docs/images/mcp-bridge-{en,zh}.png`) embedded prominently in `README.md` and `README.zh-CN.md`.
+
+### Changed
+
+- Sharpened the project tagline and repository description to immediately highlight turning Google Gemini Web into a local-first AI agent harness with local repo tools, Agent Skills, and MCP bridging.
+
+### Fixed
+
+- Fixed cross-platform CI test determinism on English (`en-US`) Windows and Linux runners by pinning `systemLocale: "zh-CN"` in Chinese-assertion integration suites, awaiting `probeRuntimeEnvironment()` in fallback probe tests, and respecting `RG_AVAILABLE` in dual-engine glob/grep assertions.
+
 ## [0.32.2] - 2026-12-28
 
 ### Added

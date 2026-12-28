@@ -422,7 +422,7 @@ describe("glob/grep 双引擎一致性（ripgrep 对照纯 Node 降级）", () =
     const rgResult = await globFilesSafe(root, store, { pattern: "**/*", forceEngine: "ripgrep" });
     const nodeResult = await globFilesSafe(root, store, { pattern: "**/*", forceEngine: "node" });
 
-    expect(rgResult.engine).toBe("ripgrep");
+    expect(rgResult.engine).toBe(RG_AVAILABLE ? "ripgrep" : "node");
     expect(nodeResult.engine).toBe("node");
     expect(rgResult.files).toEqual(nodeResult.files);
     expect(rgResult.files).not.toContain(".env");
@@ -459,7 +459,7 @@ describe("glob/grep 双引擎一致性（ripgrep 对照纯 Node 降级）", () =
     for (const testCase of cases) {
       const rgResult = await grepSearchSafe(root, store, { ...testCase.opts, forceEngine: "ripgrep" });
       const nodeResult = await grepSearchSafe(root, store, { ...testCase.opts, forceEngine: "node" });
-      expect(rgResult.engine).toBe("ripgrep");
+      expect(rgResult.engine).toBe(RG_AVAILABLE ? "ripgrep" : "node");
       expect(nodeResult.engine).toBe("node");
       expect(rgResult.matches, testCase.name).toEqual(nodeResult.matches);
       expect(rgResult.truncated, testCase.name).toBe(nodeResult.truncated);

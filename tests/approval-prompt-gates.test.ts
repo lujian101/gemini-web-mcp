@@ -133,6 +133,7 @@ async function startHub(
     port: 0,
     stateDir,
     publicBaseUrl: null,
+    systemLocale: "zh-CN",
     prompter,
     defaultGlobalRoot: path.join(stateDir, "empty-skills"),
     mcpBridgeOptions: { discoveryHomeDir: stateDir, discoveryAppDataDir: stateDir },

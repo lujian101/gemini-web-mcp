@@ -8,11 +8,37 @@
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-6366F1)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-一个开源的、本地优先的远程 **MCP（Model Context Protocol）** 桌面管理中枢，用于将本机项目目录、受控工具、本地技能库与本机已接入的其他 MCP 服务通过公网 HTTPS 安全接入 **Google Gemini Web**（`gemini.google.com`）——内置 **OAuth 2.1 配对认证**、**桌面置顶审批浮窗**、**中英文双语界面热切换** 与 **Tailscale Funnel 一键诊断**。
+> **像使用本地 Agent Harness 一样使用 Google Gemini Web** —— 直连本机代码库、复用本地**技能库（Skills）**、一键桥接本机已有 **MCP 服务**，每次敏感操作均经桌面置顶浮窗实时审批。
+
+一个开源的、本地优先的远程 **MCP（Model Context Protocol）** 桌面管理中枢，面向 **Google Gemini Web**（`gemini.google.com`）提供 **OAuth 2.1 配对认证**、**桌面置顶审批浮窗**、**中英文双语界面热切换** 与 **Tailscale Funnel 一键诊断**。
 
 <p align="center">
   <img src="docs/images/dashboard-zh.png" alt="Gemini Web MCP 管理中枢 — 连接总控" width="880" />
 </p>
+
+## 核心特色一览
+
+### 1. 本地技能库（复用 `~/.agents/skills` 与项目 `.agents/skills`）
+
+把你本机已为其他编程 Agent 维护的 `SKILL.md` 技能直接接入 Gemini Web，告别反复复制粘贴。每个技能以「**是否开启**」和「**模型主动调用 / 仅手动调用**」两个独立属性管理，新发现默认停用，模型按需通过 `read_skill` 加载完整说明与附属文件。
+
+<p align="center">
+  <img src="docs/images/skills-zh.png" alt="本地技能库：全局与项目技能分组、双属性开关与正文预览" width="880" />
+</p>
+
+### 2. 常驻 MCP 桥接（把本机其他 Agent 的 MCP 服务无缝转给 Gemini Web）
+
+已经在 Claude Code、Codex、Cursor、VS Code 或 OpenCode 里配好了一堆 `stdio` / Streamable HTTP / SSE MCP 服务？通过**导入中心**只读扫描一键导入、按全局或项目作用域分组、自动脱敏环境变量与请求头密钥，按需把全局工具平铺到顶层，写操作自动经桌面审批浮窗把关。
+
+<p align="center">
+  <img src="docs/images/mcp-bridge-zh.png" alt="MCP 桥接：统一管理 stdio 与 HTTP 上游服务、工具清单与只读白名单" width="880" />
+</p>
+
+### 3. 实时桌面审批与透明通信链路
+
+| 桌面置顶审批浮窗（带 Diff 预览与影响/有效期说明） | 八节点交互式通信流程图与本机运行状态 |
+| :---: | :---: |
+| <img src="docs/images/approval-popup-zh.png" alt="桌面置顶审批浮窗" width="420" /> | <img src="docs/images/communication-guide-zh.png" alt="八节点通信流程图与本机运行状态" width="460" /> |
 
 ## 典型使用场景
 
@@ -20,12 +46,6 @@
 - **复用已有的本地技能库与 MCP 服务**：直接把本机 `~/.agents/skills`、项目 `.agents/skills` 以及已在 Claude Code、Codex、Cursor、VS Code、OpenCode 中配置好的 MCP 服务安全接入 Gemini Web，无需重复维护。
 - **精细掌控送给模型的上下文**：组合全局/项目规范模块、受控本机 Markdown 章节引用、仓库文档、本机解释器与开发工具版本事实，并在「上下文预览」页提前核对截断、重复与潜在冲突。
 - **看懂并审计每一次远程调用**：在「活动记录」查看脱敏预览与放行依据，在「学习与指南 → 调用回放」逐步复盘单次历史判定，或在「授权实验」无副作用演练审批边界。
-
-## 界面预览
-
-| 桌面置顶审批浮窗（带 Diff 预览与影响说明） | 交互式通信流程图与本机运行状态 |
-| :---: | :---: |
-| <img src="docs/images/approval-popup-zh.png" alt="桌面置顶审批浮窗" width="420" /> | <img src="docs/images/communication-guide-zh.png" alt="八节点通信流程图与本机运行状态" width="460" /> |
 
 ## 安全心智模型
 

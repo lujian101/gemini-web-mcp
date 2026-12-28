@@ -304,6 +304,7 @@ describe("验证各类授权的期限与清除边界", () => {
       port: 0,
       stateDir,
       publicBaseUrl: null,
+      systemLocale: "zh-CN",
       prompter,
       defaultGlobalRoot: path.join(stateDir, "empty-global-skills"),
       log: () => undefined,

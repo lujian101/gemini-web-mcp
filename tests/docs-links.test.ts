@@ -103,6 +103,8 @@ describe("public bilingual documentation integrity", () => {
     expect(cjkMatches, "README.md must not contain residual Chinese text").toEqual([]);
 
     expect(readme).toContain("docs/images/dashboard-en.png");
+    expect(readme).toContain("docs/images/skills-en.png");
+    expect(readme).toContain("docs/images/mcp-bridge-en.png");
     expect(readme).toContain("docs/images/approval-popup-en.png");
     expect(readme).toContain("docs/images/communication-guide-en.png");
     expect(readme).toContain("docs/architecture.en.md");
@@ -113,6 +115,8 @@ describe("public bilingual documentation integrity", () => {
   it("ensures Chinese README embeds sanitized Chinese screenshots and links to Chinese guides", () => {
     const readmeZh = fs.readFileSync(path.join(REPO_ROOT, "README.zh-CN.md"), "utf8");
     expect(readmeZh).toContain("docs/images/dashboard-zh.png");
+    expect(readmeZh).toContain("docs/images/skills-zh.png");
+    expect(readmeZh).toContain("docs/images/mcp-bridge-zh.png");
     expect(readmeZh).toContain("docs/images/approval-popup-zh.png");
     expect(readmeZh).toContain("docs/images/communication-guide-zh.png");
     expect(readmeZh).toContain("docs/architecture.md");

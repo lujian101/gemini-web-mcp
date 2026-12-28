@@ -1,7 +1,7 @@
 {
   "name": "gemini-web-mcp",
-  "version": "0.32.2",
-  "description": "Local-first OAuth 2.1 MCP Desktop Hub with real-time Electron approval popups and Tailscale Funnel discovery for Google Gemini Web",
+  "version": "0.32.3",
+  "description": "Use Google Gemini Web like a local AI agent harness — access local repos, reuse Agent Skills, and bridge existing MCP servers with real-time desktop approval",
   "keywords": [
     "mcp",
     "model-context-protocol",

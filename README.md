@@ -8,11 +8,37 @@
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-6366F1)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-An open-source, local-first remote **Model Context Protocol (MCP)** Desktop Hub for securely connecting local project directories, controlled tools, local Agent skills, and local MCP servers to **Google Gemini Web** (`gemini.google.com`) over public HTTPS — backed by **OAuth 2.1**, **real-time desktop approval popups**, **bilingual (`en-US` / `zh-CN`) UI**, and **built-in Tailscale Funnel diagnostics**.
+> **Use Google Gemini Web like a local AI agent harness** — inspect and edit local repositories, reuse your existing **Agent Skills**, and bridge local **MCP servers** over HTTPS with real-time desktop approval.
+
+An open-source, local-first remote **Model Context Protocol (MCP)** Desktop Hub for **Google Gemini Web** (`gemini.google.com`), backed by **OAuth 2.1**, **always-on-top desktop approval popups**, **bilingual (`en-US` / `zh-CN`) UI**, and **built-in Tailscale Funnel diagnostics**.
 
 <p align="center">
   <img src="docs/images/dashboard-en.png" alt="Gemini Web MCP Hub — Connection Hub" width="880" />
 </p>
+
+## Signature Capabilities at a Glance
+
+### 1. Local Skill Library (`~/.agents/skills` & Project `.agents/skills`)
+
+Reuse the exact `SKILL.md` skills you already maintain for local coding agents — zero copy-pasting into chat. Every skill has two independent controls (**Enabled** and **Model-invocable** vs **Manual only**), stays disabled by default when discovered, and loads full instructions/attachments on demand via `read_skill`.
+
+<p align="center">
+  <img src="docs/images/skills-en.png" alt="Local Skill Library with global & project skills and SKILL.md preview" width="880" />
+</p>
+
+### 2. Resident MCP Bridge (Forward Existing Local MCP Servers to Gemini Web)
+
+Already configured MCP servers (`stdio`, Streamable HTTP, or SSE) for Claude Code, Codex, Cursor, VS Code, or OpenCode? Import them read-only in one click via the **Import Center**, scope servers globally or per project, mask secrets automatically, optionally flatten global tools to top level, and gate write calls behind desktop approval.
+
+<p align="center">
+  <img src="docs/images/mcp-bridge-en.png" alt="Resident MCP Bridge managing stdio and HTTP servers with tool read-only controls" width="880" />
+</p>
+
+### 3. Real-Time Desktop Approval & Transparent Communication Flow
+
+| Always-on-Top Desktop Approval Popup (Live Diff + Impact & Validity) | 8-Node Communication Flow & Live Status |
+| :---: | :---: |
+| <img src="docs/images/approval-popup-en.png" alt="Always-on-top desktop approval popup with diff preview" width="420" /> | <img src="docs/images/communication-guide-en.png" alt="8-node communication flow diagram and live status view" width="460" /> |
 
 ## Typical Use Cases
 
@@ -20,12 +46,6 @@ An open-source, local-first remote **Model Context Protocol (MCP)** Desktop Hub 
 - **Reuse local Agent skills & existing MCP servers**: Expose your existing `~/.agents/skills` (or project `.agents/skills`) and MCP servers configured for Claude Code, Codex, Cursor, VS Code, or OpenCode to Gemini Web without duplicating configs.
 - **Control what context Gemini actually receives**: Combine reusable prompt modules, controlled Markdown section references, repository guides, runtime interpreter facts, and toolchain versions — then inspect the exact assembled output in **Context Preview** before chatting.
 - **Understand and audit every remote tool call**: Trace every call in **Activity**, replay any historical decision step-by-step in **Learning & Guide → Call Replay**, or practice authorization boundaries in **Approval Lab** without modifying any files.
-
-## Interface Preview
-
-| Always-on-Top Desktop Approval Popup | Interactive Communication Flow & Live Status |
-| :---: | :---: |
-| <img src="docs/images/approval-popup-en.png" alt="Always-on-top desktop approval popup with diff preview" width="420" /> | <img src="docs/images/communication-guide-en.png" alt="8-node communication flow diagram and live status view" width="460" /> |
 
 ## Security Mental Model
 
