@@ -1,0 +1,210 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify release tag matches package.json and src/version.ts
+        id: version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME || "";
+            if (!tag.startsWith("v")) {
+              console.error(`Release tag must start with "v", got: ${tag}`);
+              process.exit(1);
+            }
+            const tagVersion = tag.slice(1);
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const versionSource = fs.readFileSync("src/version.ts", "utf8");
+            const match = versionSource.match(/export\s+const\s+HUB_VERSION\s*=\s*"([^"]+)"/);
+            const hubVersion = match ? match[1] : "";
+            if (!pkg.version || !hubVersion) {
+              console.error("Failed to read package.json version or src/version.ts HUB_VERSION.");
+              process.exit(1);
+            }
+            if (tagVersion !== pkg.version || pkg.version !== hubVersion) {
+              console.error(
+                `Version mismatch: tag=${tagVersion}, package.json=${pkg.version}, src/version.ts=${hubVersion}`
+              );
+              process.exit(1);
+            }
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              [
+                `version=${tagVersion}`,
+                `installer_name=Gemini Web MCP Setup ${tagVersion}.exe`,
+                `portable_name=Gemini Web MCP ${tagVersion}.exe`,
+                `checksums_name=SHA256SUMS.txt`,
+              ].join("\n") + "\n"
+            );
+            console.log(`Verified release version: ${tagVersion}`);
+          '
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Run static OSS readiness check
+        run: pnpm check:oss
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run unit and integration tests
+        run: pnpm test
+
+      - name: Package Windows NSIS installer and portable binary
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm dist:win -- --publish never
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+          PORTABLE_NAME: ${{ steps.version.outputs.portable_name }}
+          CHECKSUMS_NAME: ${{ steps.version.outputs.checksums_name }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const artifacts = [
+              process.env.INSTALLER_NAME,
+              process.env.PORTABLE_NAME,
+            ];
+            const lines = [];
+            for (const fileName of artifacts) {
+              const filePath = path.join("release", fileName);
+              if (!fs.existsSync(filePath)) {
+                console.error(`Missing expected release artifact: ${filePath}`);
+                process.exit(1);
+              }
+              const hash = crypto
+                .createHash("sha256")
+                .update(fs.readFileSync(filePath))
+                .digest("hex");
+              lines.push(`${hash}  ${fileName}`);
+            }
+            const outPath = path.join("release", process.env.CHECKSUMS_NAME);
+            fs.writeFileSync(outPath, lines.join("\n") + "\n", "utf8");
+            console.log(fs.readFileSync(outPath, "utf8"));
+          '
+
+      - name: Prepare release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+          PORTABLE_NAME: ${{ steps.version.outputs.portable_name }}
+          CHECKSUMS_NAME: ${{ steps.version.outputs.checksums_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME;
+            const installerName = process.env.INSTALLER_NAME;
+            const portableName = process.env.PORTABLE_NAME;
+            const checksumsName = process.env.CHECKSUMS_NAME;
+            const repo = process.env.REPO_SLUG;
+            const notes = [
+              `## Gemini Web MCP ${tag}`,
+              "",
+              "### Downloads (Windows x64)",
+              "",
+              `- **NSIS Installer**: \`${installerName}\``,
+              `- **Portable Executable**: \`${portableName}\``,
+              `- **SHA-256 Checksums**: \`${checksumsName}\``,
+              "",
+              "### Unsigned Binary & Windows SmartScreen Notice",
+              "",
+              "These Windows binaries are built directly from this repository by GitHub Actions and are **not currently Authenticode code-signed**. Windows Defender SmartScreen may display an \"Unknown publisher\" warning on first launch.",
+              "",
+              `Before running either executable, verify its SHA-256 hash against \`${checksumsName}\` in PowerShell:`,
+              "",
+              "```powershell",
+              `Get-FileHash -Algorithm SHA256 ".\\${installerName}"`,
+              `Get-FileHash -Algorithm SHA256 ".\\${portableName}"`,
+              `Get-Content ".\\${checksumsName}"`,
+              "```",
+              "",
+              "### Build from Source",
+              "",
+              "If you prefer not to run unsigned prebuilt binaries, you can build the exact same installers locally from the tagged source:",
+              "",
+              "```bash",
+              `git clone https://github.com/${repo}.git`,
+              "cd gemini-web-mcp",
+              `git checkout ${tag}`,
+              "pnpm install --frozen-lockfile",
+              "pnpm typecheck",
+              "pnpm test",
+              "pnpm dist:win",
+              "```",
+              "",
+              "### Documentation",
+              "",
+              "- Changelog: `CHANGELOG.md`",
+              "- Security Policy: `SECURITY.md`",
+              "",
+            ].join("\n");
+            fs.writeFileSync("release/RELEASE_NOTES.md", notes, "utf8");
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          INSTALLER_NAME: ${{ steps.version.outputs.installer_name }}
+          PORTABLE_NAME: ${{ steps.version.outputs.portable_name }}
+          CHECKSUMS_NAME: ${{ steps.version.outputs.checksums_name }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $tag = $env:TAG_NAME
+          $installer = "release/$($env:INSTALLER_NAME)"
+          $portable = "release/$($env:PORTABLE_NAME)"
+          $checksums = "release/$($env:CHECKSUMS_NAME)"
+          $ghArgs = @(
+            $tag,
+            $installer,
+            $portable,
+            $checksums,
+            "--title", "Gemini Web MCP $tag",
+            "--notes-file", "release/RELEASE_NOTES.md"
+          )
+          if ($version -match "-") {
+            $ghArgs += "--prerelease"
+          }
+          gh release create @ghArgs

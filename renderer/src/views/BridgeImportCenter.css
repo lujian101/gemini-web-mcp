@@ -1,0 +1,380 @@
+.bic dialog pre {
+  max-height: 180px;
+  overflow: auto;
+  padding: 12px;
+  font-size: 12px;
+  background: var(--bg);
+  white-space: pre-wrap;
+}
+.bic dialog summary {
+  cursor: pointer;
+  color: #93c5fd;
+}
+.bic dialog details button {
+  margin: 0 8px 6px 0;
+}
+.bic {
+  container-type: inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+}
+
+.bic-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+.bic-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: 16px;
+}
+
+.bic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+
+.bic-card p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.bic-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--blue-soft);
+  color: #93c5fd;
+  flex: none;
+}
+
+.bic-icon.mint {
+  background: var(--emerald-soft);
+  color: #6ee7b7;
+}
+
+.bic-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bic-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.bic-source-dot {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--bg-soft);
+  color: #93c5fd;
+  font-size: 12px;
+  flex: none;
+}
+
+.bic-panel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.bic-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.bic-chip {
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.bic-chip:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.bic-chip.chosen {
+  background: var(--blue-soft);
+  border-color: rgba(59, 130, 246, 0.4);
+  color: #93c5fd;
+}
+
+.bic-chip:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.bic {
+  min-width: 0;
+  height: 100%;
+  color: var(--text);
+}
+.bic .bic-body > * {
+  flex-shrink: 0;
+}
+.bic p,
+.bic h2,
+.bic h3 {
+  margin: 0;
+}
+.bic h2 {
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+.bic p,
+.bic small {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.bic small {
+  display: block;
+  font-size: 12px;
+}
+.bic-top,
+.bic-progress,
+.bic-progress span {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.bic-top {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.bic-top .btn,
+.bic-card .btn,
+.bic-item .btn {
+  white-space: nowrap;
+}
+.bic-progress {
+  color: var(--text-muted);
+  margin: 6px 0 10px;
+}
+.bic-progress span {
+  flex: 1;
+  white-space: nowrap;
+  gap: 8px;
+  font-size: 13px;
+}
+.bic-progress span:last-child {
+  flex: none;
+}
+.bic-progress span:not(:last-child)::after {
+  content: "";
+  height: 1px;
+  flex: 1;
+  background: var(--border-strong);
+}
+.bic-progress b {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+}
+.bic-progress .active {
+  color: #a8ccff;
+}
+.bic-progress .active b {
+  background: #316fe2;
+  color: white;
+}
+.bic-progress .done {
+  color: #67e4c4;
+}
+.bic-card {
+  min-width: 0;
+}
+.bic-card label {
+  margin-top: auto;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.bic-card select,
+.bic form .input {
+  margin-top: 6px;
+  width: 100%;
+}
+.bic textarea.input {
+  height: auto;
+  min-height: 135px;
+  flex: 1;
+  resize: vertical;
+  font: 13px/1.6 var(--mono);
+  padding: 12px;
+  background: var(--bg);
+}
+.bic select.input {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.bic-top label {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.bic-top select.input {
+  max-width: 235px;
+  width: auto;
+}
+.bic .bic-note {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.bic .bic-note svg {
+  color: #6ee7b7;
+  flex: none;
+}
+.bic-tools {
+  justify-content: flex-start;
+  gap: 5px;
+}
+.bic-item {
+  display: grid;
+  grid-template-columns: 18px minmax(120px, 1fr) 100px minmax(140px, 1.3fr) 104px;
+  gap: 12px;
+  align-items: center;
+  padding: 14px 16px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.bic-item:hover {
+  background: var(--bg-soft);
+}
+.bic-item input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--blue);
+}
+.bic-item .btn {
+  justify-self: end;
+}
+.bic-badge {
+  border-radius: 6px;
+  background: var(--amber-soft);
+  color: #ffd193;
+  padding: 4px 8px;
+  font-size: 12px;
+  justify-self: start;
+}
+.bic-badge.ready,
+.bic-badge.imported {
+  color: #70e4c6;
+  background: var(--emerald-soft);
+}
+.bic-badge.duplicate {
+  background: var(--bg-hover);
+  color: #b9cbe0;
+}
+.bic-badge.failed,
+.bic-error {
+  background: var(--rose-soft);
+  color: #ffabb7;
+}
+.bic-error,
+.bic-panel > .bic-note {
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.bic footer {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  padding: 13px 16px;
+  gap: 8px;
+}
+.bic footer > div {
+  flex: 1;
+  min-width: 150px;
+}
+.bic footer p {
+  font-size: 12px;
+}
+.bic dialog {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  color: var(--text);
+  width: min(470px, 92vw);
+  padding: 22px;
+  box-shadow: 0 20px 70px #0007;
+}
+.bic dialog::backdrop {
+  background: #030812aa;
+  backdrop-filter: blur(3px);
+}
+.bic form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.bic form [role="alert"] {
+  color: #ffabb7;
+}
+@container (max-width:680px) {
+  .bic-cards {
+    grid-template-columns: 1fr;
+  }
+  .bic-item {
+    grid-template-columns: 18px 1fr auto;
+    gap: 7px;
+  }
+  .bic-item p {
+    grid-column: 2;
+  }
+  .bic-progress span {
+    font-size: 12px;
+  }
+  .bic-progress {
+    gap: 5px;
+  }
+}

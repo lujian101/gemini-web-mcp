@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "host": "127.0.0.1",
+  "port": 48800,
+  "domainMode": "tailscale-auto",
+  "customPublicUrl": "",
+  "approvalTimeoutSeconds": 15,
+  "writeGrantMinutes": 30,
+  "pairingTtlMinutes": 2,
+  "launchAtLogin": false,
+  "debugMode": false,
+  "recordPayloadPreview": true,
+  "runtimeEnvironmentFields": [
+    "system",
+    "architecture",
+    "interpreter",
+    "encoding",
+    "limits"
+  ],
+  "toolchainTools": [],
+  "toolchainSuggestions": {},
+  "managementEnabled": false,
+  "managementPort": 48730,
+  "locale": "system"
+}

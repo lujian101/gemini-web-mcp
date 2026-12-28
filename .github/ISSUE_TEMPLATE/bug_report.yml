@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a reproducible bug in Gemini Web MCP
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+        **Security notice:** Do not report exploitable security vulnerabilities in public issues. Use **GitHub Private Security Advisories** (see `SECURITY.md`) instead.
+        **Privacy reminder:** Redact personal paths, usernames, real `.ts.net` tailnet domains, OAuth tokens, browser cookies, and bridge credentials before submitting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the behavior.
+      placeholder: |
+        1. Open Gemini Web MCP desktop app
+        2. Configure ...
+        3. Trigger tool call ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Version shown in the app sidebar or package.json (e.g., 0.31.7).
+      placeholder: "0.31.7"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system & runtime mode
+      options:
+        - Windows (Desktop App - NSIS Installer)
+        - Windows (Desktop App - Portable)
+        - Windows (Headless CLI)
+        - Linux (Headless CLI)
+        - macOS (Headless CLI)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or error output
+      description: Paste any relevant sanitized error messages or console logs.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy & security check
+      options:
+        - label: I have redacted personal paths, real `.ts.net` domains, tokens, cookies, and credentials.
+          required: true
+        - label: This is not an exploitable security vulnerability (security reports go to GitHub Private Security Advisories).
+          required: true

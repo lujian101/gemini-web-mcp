@@ -1,0 +1,107 @@
+{
+  "name": "gemini-web-mcp",
+  "version": "0.32.2",
+  "description": "Local-first OAuth 2.1 MCP Desktop Hub with real-time Electron approval popups and Tailscale Funnel discovery for Google Gemini Web",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "gemini-web",
+    "electron",
+    "tailscale",
+    "oauth2",
+    "local-first"
+  ],
+  "main": "dist/electron/main.js",
+  "type": "module",
+  "license": "MIT",
+  "author": "Gemini Web MCP Contributors",
+  "homepage": "https://github.com/lujian101/gemini-web-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lujian101/gemini-web-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lujian101/gemini-web-mcp/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:main": "tsc -p tsconfig.json",
+    "build:renderer": "vite build",
+    "build": "pnpm build:main && pnpm build:renderer",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "check:oss": "node scripts/check-oss-readiness.mjs",
+    "export:public": "node scripts/export-public-repo.mjs",
+    "test": "vitest run",
+    "test:desktop": "pnpm build && electron tests/desktop-import.cjs",
+    "start": "electron .",
+    "dev:renderer": "vite",
+    "probe": "tsx src/index.ts",
+    "dist:win": "pnpm build && electron-builder --win",
+    "dist:win:dir": "pnpm build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.1.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.4.0",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12",
+    "lucide-react": "^0.511.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "^6.2.0",
+    "vitest": "^3.2.0"
+  },
+  "build": {
+    "appId": "com.geminiwebmcp.hub",
+    "productName": "Gemini Web MCP",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-renderer/**/*",
+      "build/icon.png",
+      "build/icon-128.png",
+      "build/favicon.ico",
+      "scripts/approval-dialog.ps1",
+      "LICENSE",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "signAndEditExecutable": true,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}
