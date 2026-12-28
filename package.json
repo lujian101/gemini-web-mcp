@@ -43,7 +43,7 @@
     "dist:win:dir": "pnpm build && electron-builder --win --dir"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "express": "^5.1.0",
     "zod": "^3.25.0"
   },
