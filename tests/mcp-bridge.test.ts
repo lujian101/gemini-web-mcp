@@ -333,7 +333,7 @@ await server.connect(new StdioServerTransport());
   function createHub(
     prompter: ApprovalPrompter,
     stateDir = makeTempDir(),
-    desktopOptions: Pick<HubServiceOptions, "desktopWindowInspector" | "desktopControlNow"> = {}
+    desktopOptions: Pick<HubServiceOptions, "desktopWindowInspector" | "desktopControlNow" | "systemLocale"> = {}
   ): HubService {
     const hub = new HubService({
       port: 0,
@@ -1432,6 +1432,7 @@ await server.connect(new StdioServerTransport());
         return "allow_once";
       },
     }, makeTempDir(), {
+      systemLocale: "zh-CN",
       desktopWindowInspector: () => ({
         approvalVisible: false,
         hubWindows: [{ x: 2400, y: 100, width: 1200, height: 800 }],

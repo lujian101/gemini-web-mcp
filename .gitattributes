@@ -1,0 +1,7 @@
+# Normalize text files to LF on checkout across platforms (prevents CRLF breaking .mjs shebang imports in Vitest).
+* text=auto eol=lf
+
+# Windows script formats keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
