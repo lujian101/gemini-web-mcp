@@ -1,3 +1,5 @@
+import type { DesktopControlConfig } from "../../src/core/desktop-control-preset.js";
+
 export type ProjectReadMode = "auto" | "ask" | "deny";
 export type ProjectWriteMode = "ask" | "auto" | "deny";
 export type ProjectCommandMode = "ask" | "deny";
@@ -532,6 +534,8 @@ export interface ActivityDecision {
   effect?: ActivityEffect;
   prompt?: import("../../src/core/approval-explanation").ActivityPromptSnapshot;
   issued?: ActivityEffect;
+  desktopBlock?: import("../../src/core/desktop-control").DesktopControlBlockReason;
+  desktopGuardStage?: import("../../src/core/desktop-control").DesktopGuardStage;
 }
 
 /** 判定之后工具是否真的执行。 */
@@ -601,6 +605,8 @@ export interface McpBridgeServerConfig {
   exposeFlat: boolean;
   approvalPolicy: McpBridgeApprovalPolicy;
   readOnlyTools: string[];
+  disabledTools: string[];
+  desktopControl?: DesktopControlConfig;
   concurrencyMode: McpBridgeConcurrencyMode;
   timeoutMs: number;
   scope?: McpBridgeScope;
@@ -617,6 +623,7 @@ export type McpBridgeServerInput = Omit<
   | "exposeFlat"
   | "approvalPolicy"
   | "readOnlyTools"
+  | "disabledTools"
   | "concurrencyMode"
   | "timeoutMs"
 > & {
@@ -624,6 +631,7 @@ export type McpBridgeServerInput = Omit<
   exposeFlat?: boolean;
   approvalPolicy?: McpBridgeApprovalPolicy;
   readOnlyTools?: string[];
+  disabledTools?: string[];
   concurrencyMode?: McpBridgeConcurrencyMode;
   timeoutMs?: number;
 };
@@ -838,6 +846,7 @@ export interface HubSnapshot {
   timedWriteGrants?: TimedWriteGrantStatus[];
   skills: SkillSnapshot;
   mcpBridges: McpBridgeSnapshot;
+  desktopPermissions?: import("../../src/core/desktop-control").DesktopPermissionsView;
   activities: ActivityEntry[];
   quota: GeminiQuotaSnapshot | null;
   runtimeEnvironment: RuntimeEnvironmentSnapshot | null;
@@ -1023,6 +1032,9 @@ export interface GeminiHubBridge {
   updateCustomRedlines(patterns: string[]): Promise<HubSnapshot>;
   clearApprovals(): Promise<HubSnapshot>;
   mcpBridgeAdd(input: McpBridgeServerInput): Promise<McpBridgeMutationResponse>;
+  desktopControlProbe(): Promise<"available" | "unavailable" | "unsupported">;
+  setDesktopObservation(serverId: string, pairingId: string, enabled: boolean): Promise<boolean>;
+  revokeDesktopGrant(grantId: string): Promise<boolean>;
   mcpBridgeUpdate(id: string, patch: McpBridgeServerPatch): Promise<McpBridgeMutationResponse>;
   mcpBridgeRemove(id: string): Promise<McpBridgeMutationResponse>;
   mcpBridgeToggle(id: string, enabled: boolean): Promise<McpBridgeMutationResponse>;
@@ -1068,7 +1080,10 @@ export interface GeminiHubBridge {
   readClipboard(): Promise<string>;
   openExternal(url: string): Promise<boolean>;
   openStateDir(): Promise<boolean>;
-  testApprovalPopup(): Promise<{ decision: string }>;
+  testApprovalPopup(scenario?: "read" | "write" | "command" | "mcp_bridge"): Promise<{
+    decision: string;
+    scenario?: "read" | "write" | "command" | "mcp_bridge";
+  }>;
   minimizeToTray(): Promise<boolean>;
   saveGeminiQuotaCookie(
     rawInput: string
@@ -1087,6 +1102,7 @@ export interface GeminiHubBridge {
   onLocale(cb: (locale: ResolvedLocale) => void): () => void;
   onApprovalPrompt(cb: (payload: ApprovalUiPayload) => void): () => void;
   submitApprovalDecision(requestId: string, decision: string): Promise<boolean>;
+  resizeApprovalWindow?(requestId: string, height: number): Promise<boolean>;
 }
 
 declare global {

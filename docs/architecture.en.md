@@ -1,7 +1,7 @@
 ---
 title: Architecture & Module Design
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 type: reference
 tags: [architecture, mcp, oauth, electron, skills, mcp-bridge, en]
 tier: 2
@@ -166,6 +166,18 @@ All runtime data is stored outside the repository (Windows default: `%LOCALAPPDA
 
 - `src/core/i18n.ts` exports `zhCN` as the key source and types `enUS` as `Record<TranslationKey, string>`, ensuring compile-time symmetry and automated placeholder/zero-Chinese parity checks (`tests/i18n.test.ts`).
 - `UserConfig.locale` (`system` / `zh-CN` / `en-US`, defaulting to `system`) persists in `config.json`. Switching languages in the sidebar footer immediately refreshes the main window, system tray menus/tooltips (`tray-content.ts`), prewarmed approval popup (`hub:locale`), and browser OAuth pairing page without restarting. Protocol identifiers, tool names, API contracts, and user-authored content remain untranslated.
+
+### 10. Managed MCP Bridge Desktop Control
+
+Desktop Control is exposed through a managed `Windows-MCP` bridge preset launched with `uvx windows-mcp serve`. The public `/mcp` contract keeps its 13 non-bridge tools. The preset disables `PowerShell`, `FileSystem`, `Registry`, and `Process`. Disabled tools are hidden from gateway and flattened listings, then rejected again at the call boundary. `Snapshot`, `Screenshot`, `DisplayInventory`, `Wait`, `WaitFor`, and `Scrape` are classified as observation tools. Other tools, including newly discovered names, require active-control approval. Desktop bridge calls always use approval and a single serialized queue.
+
+Observation prompts for each call by default. A session observation setting can be enabled for a specific bridge and OAuth pairing. Active control allows a one-time approval or a timed desktop control grant. The default is 10 minutes, configurable from 1 to 30 minutes. A grant is bound to one bridge and pairing, only one can be active on the machine, and its state remains in process memory. Expiry, revocation, bridge changes or disablement, and pairing invalidation end the grant. The grant also covers observation within the same scope and can be revoked from Authorization.
+
+While an approval popup is visible, desktop calls are frozen before queue admission and forwarding. Active-control guard checks depend on how each tool uses window focus. Keyboard/mouse injection tools (including `App` `resize` without a window `name` and unknown tools) check target arguments (Hub windows, `gemini.google.com`, OAuth authorization paths, or Gemini titles), visible Hub window rectangles, and the foreground process and title; they are blocked when the foreground is a Gemini Web conversation or a Hub window, fail closed when inspection is unavailable, and manual approval cannot override them. Explicit-target `App` modes (`launch`, `launch_executable`, `switch`, and `resize` with a window `name`) skip the foreground restriction but still check argument targets and coordinates. `Notification` and `Clipboard` do not target windows and skip foreground and argument window-target matching. Non-disabled guard denials return `status: "blocked"`, `retryable: false`, and specific guidance (`status: "disabled"` is kept for disabled tools). A non-focus-stealing status capsule appears while a grant is active. Its stop button and the global `Ctrl+Alt+Shift+F12` shortcut revoke the grant and cancel in-flight calls. If that shortcut is unavailable, the app tries `Ctrl+Alt+Shift+F11`. Actions already completed by the upstream process cannot be rolled back.
+
+Image blocks are limited to PNG/JPEG input. One response accepts at most 20 MiB of encoded image data strings and emits at most 1 MiB of compressed images. Decoding is capped at 64 million pixels, with maximum edge targets of 1600, 1200, then 800 pixels. Images that cannot be decoded or fit the output budget are omitted with a text notice. Compression does not establish that the current Gemini Web client can consume MCP image blocks. The preset requires Windows and local `uvx`, while foreground-window identification depends on operating-system process and title data. Gemini image consumption and real keyboard or mouse operation remain untested.
+
+See [ADR 0008](adr/0008-managed-bridge-desktop-control-boundary.md) and the [Skills & MCP Bridge Guide](skills-and-mcp-bridge-guide.en.md) for the decision and setup workflow.
 
 ## Further Reading
 

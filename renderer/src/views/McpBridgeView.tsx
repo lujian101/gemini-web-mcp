@@ -1,4 +1,5 @@
 import { BridgeImportCenter } from "./BridgeImportCenter";
+import { DesktopObservationPanel } from "./DesktopPermissionsPanel";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Blocks,
@@ -27,6 +28,7 @@ import type {
 } from "../types";
 import { useI18n } from "../i18n";
 import type { TranslateFn, TranslationKey } from "../../../src/core/i18n";
+import { DESKTOP_CONTROL_PRESET, type DesktopControlConfig } from "../../../src/core/desktop-control-preset";
 
 interface Props {
   snapshot: HubSnapshot;
@@ -57,6 +59,8 @@ interface ServerDraft {
   concurrencyMode: McpBridgeConcurrencyMode;
   timeoutSeconds: number;
   readOnlyTools: string[];
+  disabledToolsText: string;
+  desktopControl?: DesktopControlConfig;
   maskedEnvKeys: string[];
   maskedHeaderKeys: string[];
 }
@@ -147,6 +151,8 @@ function draftFromServer(server: McpBridgeServerView): ServerDraft {
     concurrencyMode: server.concurrencyMode,
     timeoutSeconds: Math.round(server.timeoutMs / 1000),
     readOnlyTools: [...server.readOnlyTools],
+    disabledToolsText: server.disabledTools.join("\n"),
+    desktopControl: server.desktopControl,
     maskedEnvKeys: [...server.maskedEnvKeys],
     maskedHeaderKeys: [...server.maskedHeaderKeys],
   };
@@ -171,6 +177,7 @@ function createEmptyDraft(): ServerDraft {
     concurrencyMode: "serialized",
     timeoutSeconds: 15,
     readOnlyTools: [],
+    disabledToolsText: "",
     maskedEnvKeys: [],
     maskedHeaderKeys: [],
   };
@@ -253,6 +260,9 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<ServerDraft | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [desktopProbe, setDesktopProbe] = useState<
+    "checking" | "available" | "unavailable" | "unsupported" | null
+  >(null);
 
   const [importing, setImporting] = useState(false);
   const [toolsExpanded, setToolsExpanded] = useState(false);
@@ -305,6 +315,8 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
     }
     if (draft.exposeFlat !== (selectedServer.scope?.kind !== "project" && selectedServer.exposeFlat)) return true;
     if (draft.approvalPolicy !== selectedServer.approvalPolicy) return true;
+    if (draft.disabledToolsText !== selectedServer.disabledTools.join("\n")) return true;
+    if (draft.desktopControl?.defaultMinutes !== selectedServer.desktopControl?.defaultMinutes) return true;
     if (draft.concurrencyMode !== selectedServer.concurrencyMode) return true;
     const timeoutMs = Math.min(18000, Math.max(2000, Math.round(draft.timeoutSeconds * 1000)));
     if (timeoutMs !== selectedServer.timeoutMs) return true;
@@ -460,6 +472,37 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
     });
   };
 
+  const probeDesktopPreset = async () => {
+    setDesktopProbe("checking");
+    try {
+      setDesktopProbe(await window.geminiHub.desktopControlProbe());
+    } catch {
+      setDesktopProbe("unavailable");
+    }
+  };
+
+  const openDesktopPreset = () => {
+    const existing = bridge.servers.find(server => server.desktopControl);
+    setCreating(!existing);
+    setSelectedId(existing?.id ?? null);
+    if (!existing) {
+      const id = bridge.servers.some(server => server.id === "windows-mcp") ? "" : "windows-mcp";
+      setDraft({
+        ...createEmptyDraft(),
+        id,
+        name: DESKTOP_CONTROL_PRESET.name,
+        command: DESKTOP_CONTROL_PRESET.command,
+        argsText: DESKTOP_CONTROL_PRESET.args.join("\n"),
+        approvalPolicy: "ask",
+        disabledToolsText: DESKTOP_CONTROL_PRESET.disabledTools.join("\n"),
+        desktopControl: { defaultMinutes: DESKTOP_CONTROL_PRESET.defaultMinutes },
+      });
+    } else {
+      setDraft(draftFromServer(existing));
+    }
+    if (desktopProbe !== "checking") void probeDesktopPreset();
+  };
+
   const handleSave = async (): Promise<boolean> => {
     if (!draft) return false;
     if (draft.scopeKind === "project" && !draft.scopeRoot.trim()) {
@@ -471,6 +514,15 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
         ? { kind: "project", root: draft.scopeRoot.trim() }
         : { kind: "global" };
     const timeoutMs = Math.min(18000, Math.max(2000, Math.round(draft.timeoutSeconds * 1000)));
+    const minutes = draft.desktopControl?.defaultMinutes;
+    if (minutes !== undefined && (!Number.isInteger(minutes) || minutes < 1 || minutes > 30)) {
+      onNotify(t("bridge.desktop.minutesInvalid"));
+      return false;
+    }
+    const toolPolicy = {
+      disabledTools: draft.disabledToolsText.split(/\r?\n/),
+      ...(draft.desktopControl ? { desktopControl: draft.desktopControl } : {}),
+    };
     if (creating) {
       if (!draft.id.trim() || !draft.name.trim()) {
         onNotify(t("bridge.notify.idAndNameRequired"));
@@ -495,6 +547,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
           concurrencyMode: draft.concurrencyMode,
           timeoutMs,
           readOnlyTools: draft.readOnlyTools,
+          ...toolPolicy,
         });
         if (!res.ok || !res.server) {
           onNotify(
@@ -527,6 +580,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
       approvalPolicy: draft.approvalPolicy,
       concurrencyMode: draft.concurrencyMode,
       timeoutMs,
+      ...toolPolicy,
     };
     let ok = false;
     await runAction("save", async () => {
@@ -748,6 +802,26 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
         </div>
       </div>
 
+      <section className="card mcp-toolbar-card" aria-label={t("bridge.desktop.configure")}>
+        <div className="mcp-toolbar">
+          <button className="btn btn-sm" onClick={openDesktopPreset} disabled={!!busy}>
+            {t("bridge.desktop.configure")}
+          </button>
+          <button className="btn btn-sm" onClick={() => void probeDesktopPreset()} disabled={desktopProbe === "checking"}>
+            {t("bridge.desktop.probe")}
+          </button>
+          {desktopProbe && <span role="status">{t(`bridge.desktop.probe.${desktopProbe}`)}</span>}
+          <code>{[DESKTOP_CONTROL_PRESET.command, ...DESKTOP_CONTROL_PRESET.args].join(" ")}</code>
+        </div>
+        <ul>
+          <li>{t("bridge.desktop.mandatory", { tools: DESKTOP_CONTROL_PRESET.disabledTools.join(", ") })}</li>
+          <li>{t("bridge.desktop.observation", { tools: DESKTOP_CONTROL_PRESET.observationTools.join(", ") })}</li>
+          <li>{t("bridge.desktop.active")}</li>
+        </ul>
+        {!snapshot.desktopPermissions?.inspectionConfigured && <p>{t("bridge.desktop.unavailable")}</p>}
+      </section>
+
+      <DesktopObservationPanel snapshot={snapshot} onNotify={onNotify} />
       <div className="mcp-split">
         <div className="mcp-server-list">
           {serverGroups.length === 0 ? (
@@ -1151,7 +1225,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                   <div className="permission-row">
                     <div className="permission-label">
                       {t("bridge.gov.policyTitle")}
-                      <small>{t("bridge.gov.policyDesc")}</small>
+                      <small>{t(draft.desktopControl ? "bridge.desktop.policy" : "bridge.gov.policyDesc")}</small>
                     </div>
                     <div className="segmented">
                       {(
@@ -1165,6 +1239,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                           key={value}
                           type="button"
                           className={`segmented-item ${draft.approvalPolicy === value ? "active" : ""}`}
+                          disabled={!!draft.desktopControl && value !== "ask"}
                           onClick={() => setDraft({ ...draft, approvalPolicy: value })}
                         >
                           {t(labelKey)}
@@ -1217,6 +1292,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                       <button
                         type="button"
                         className={`segmented-item ${draft.concurrencyMode === "parallel" ? "active" : ""}`}
+                        disabled={!!draft.desktopControl}
                         onClick={() => setDraft({ ...draft, concurrencyMode: "parallel" })}
                       >
                         {t("bridge.gov.concurrencyParallel")}
@@ -1224,6 +1300,23 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div className="mcp-section">
+                <label>
+                  {t("bridge.disabledTools.label")}
+                  <textarea className="textarea" rows={4} value={draft.disabledToolsText}
+                    onChange={event => setDraft({ ...draft, disabledToolsText: event.target.value })} />
+                </label>
+                <small>{t("bridge.disabledTools.help")}</small>
+                {draft.desktopControl && (
+                  <label>
+                    {t("bridge.desktop.minutes")}
+                    <input className="input" type="number" min={1} max={30}
+                      value={draft.desktopControl.defaultMinutes || ""}
+                      onChange={event => setDraft({ ...draft, desktopControl: { defaultMinutes: Number(event.target.value) } })} />
+                  </label>
+                )}
               </div>
 
               <div className="mcp-save-bar">
@@ -1254,7 +1347,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                       <span className="skill-collapse-title">
                         {t("bridge.tools.title", { count: selectedServer.tools.length })}
                       </span>
-                      <span className="skill-collapse-meta">{t("bridge.tools.hint")}</span>
+                      <span className="skill-collapse-meta">{t(draft.desktopControl ? "bridge.desktop.policy" : "bridge.tools.hint")}</span>
                     </button>
                     {toolsExpanded && (
                       <div className="mcp-tool-list">
@@ -1262,7 +1355,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                           <div className="mcp-empty-small">{t("bridge.tools.empty")}</div>
                         ) : (
                           selectedServer.tools.map((tool) => {
-                            const whitelisted = draft.readOnlyTools.includes(tool.name);
+                            const whitelisted = !draft.desktopControl && draft.readOnlyTools.includes(tool.name);
                             return (
                               <div className="mcp-tool-item" key={tool.name}>
                                 <div className="mcp-tool-info">
@@ -1290,7 +1383,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                                     <div className="mcp-tool-desc">{tool.description}</div>
                                   )}
                                 </div>
-                                <button
+                                {!draft.desktopControl && <button
                                   type="button"
                                   className="btn btn-sm"
                                   disabled={busy === `whitelist:${tool.name}`}
@@ -1299,7 +1392,7 @@ export const McpBridgeView: React.FC<Props> = ({ snapshot, onNotify, onCopy }) =
                                   {whitelisted
                                     ? t("bridge.tools.removeWhitelist")
                                     : t("bridge.tools.addWhitelist")}
-                                </button>
+                                </button>}
                               </div>
                             );
                           })

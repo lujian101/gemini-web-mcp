@@ -1,12 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ApprovalUiPayload, ResolvedLocale } from "./types";
 import {
   approvalChannelPoints,
   buildApprovalPromptView,
   formatApprovalCountdownLabel,
+  type ApprovalOperationType,
   type ApprovalOptionId,
   type ApprovalOptionView,
 } from "../../src/core/approval-explanation";
+import {
+  APPROVAL_PREVIEW_SCENARIOS,
+  buildApprovalPreviewRequest,
+} from "../../src/core/approval-preview";
 import { DEFAULT_RESOLVED_LOCALE, translate, type TranslationKey } from "../../src/core/i18n";
 
 const BADGE_CLASSES: Record<ApprovalUiPayload["operationType"], string> = {
@@ -14,6 +19,8 @@ const BADGE_CLASSES: Record<ApprovalUiPayload["operationType"], string> = {
   write: "pill-amber",
   command: "pill-rose",
   mcp_bridge: "pill-amber",
+  desktop_control: "pill-rose",
+  desktop_observe: "pill-blue",
 };
 
 const BADGE_KEYS: Record<ApprovalUiPayload["operationType"], TranslationKey> = {
@@ -21,6 +28,8 @@ const BADGE_KEYS: Record<ApprovalUiPayload["operationType"], TranslationKey> = {
   write: "approval.badge.write",
   command: "approval.badge.command",
   mcp_bridge: "approval.badge.mcp_bridge",
+  desktop_control: "approval.desktop.control.badge",
+  desktop_observe: "approval.desktop.observe.badge",
 };
 
 function badgeLabel(locale: ResolvedLocale, operationType: ApprovalUiPayload["operationType"]): string {
@@ -41,24 +50,58 @@ function defaultHighlightedOption(options: ApprovalOptionView[]): ApprovalOption
   return options[0]?.id ?? null;
 }
 
-function buttonVisualClass(option: ApprovalOptionView): string {
+function buttonVisualClass(option: ApprovalOptionView, totalAllowCount: number): string {
   if (option.id === "deny") return "approval-btn approval-btn-deny";
-  if (option.tone === "amber") return "approval-btn approval-btn-amber";
-  if (option.tone === "danger") return "approval-btn approval-btn-danger";
-  if (option.tone === "primary") return "approval-btn approval-btn-primary";
+  if (option.id === "allow_session" || option.id === "allow_write_30m") {
+    return "approval-btn approval-btn-primary";
+  }
+  if (option.id === "allow_once" && totalAllowCount === 1) {
+    return "approval-btn approval-btn-allow";
+  }
   if (option.id === "allow_forever") return "approval-btn approval-btn-forever";
   return "approval-btn approval-btn-secondary";
 }
 
 export const ApprovalApp: React.FC = () => {
   const [payload, setPayload] = useState<ApprovalUiPayload | null>(null);
+  const [previewScenario, setPreviewScenario] = useState<ApprovalOperationType>("read");
   const [remaining, setRemaining] = useState(15);
   const [activeOptionId, setActiveOptionId] = useState<ApprovalOptionId | null>(null);
   const [locale, setLocale] = useState<ResolvedLocale>(DEFAULT_RESOLVED_LOCALE);
 
+  const dragbarRef = useRef<HTMLDivElement | null>(null);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const contentInnerRef = useRef<HTMLDivElement | null>(null);
+  const footerRef = useRef<HTMLDivElement | null>(null);
+  const lastReportedHeightRef = useRef<{ requestId: string; height: number } | null>(null);
+
+  const activePayload = useMemo<ApprovalUiPayload | null>(() => {
+    if (!payload) return null;
+    if (!payload.isTestPreview) return payload;
+    const sampleRootPath =
+      payload.grantRootPath ??
+      (payload.operationType === "read" || payload.operationType === "command"
+        ? payload.targetPath
+        : undefined);
+    const previewReq = buildApprovalPreviewRequest(previewScenario, {
+      locale,
+      timeoutSeconds: payload.timeoutSeconds,
+      writeGrantMinutes: payload.writeGrantMinutes,
+      sampleRootPath,
+    });
+    return {
+      ...previewReq,
+      requestId: payload.requestId,
+      timeoutSeconds: payload.timeoutSeconds,
+      allowForever: Boolean(previewReq.allowForever),
+      allowWrite30m: Boolean(previewReq.allowWrite30m),
+    };
+  }, [payload, previewScenario, locale]);
+
   const view = useMemo(
-    () => (payload ? buildApprovalPromptView(payload, locale) : null),
-    [payload, locale]
+    () => (activePayload ? buildApprovalPromptView(activePayload, locale) : null),
+    [activePayload, locale]
   );
 
   useEffect(() => {
@@ -69,6 +112,7 @@ export const ApprovalApp: React.FC = () => {
     const offLocale = window.geminiHub.onLocale((next) => setLocale(next));
     const offPrompt = window.geminiHub.onApprovalPrompt((next) => {
       setPayload(next);
+      setPreviewScenario(next.operationType);
       setRemaining(next.timeoutSeconds);
       setActiveOptionId(null);
     });
@@ -87,10 +131,10 @@ export const ApprovalApp: React.FC = () => {
   useEffect(() => {
     if (!view) return;
     setActiveOptionId(defaultHighlightedOption(view.options));
-  }, [payload?.requestId, view]);
+  }, [payload?.requestId, previewScenario, view]);
 
   useEffect(() => {
-    if (!payload) return;
+    if (!payload || payload.isTestPreview) return;
     const timer = setInterval(() => {
       setRemaining((prev) => {
         if (prev <= 1) {
@@ -102,7 +146,7 @@ export const ApprovalApp: React.FC = () => {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [payload?.requestId]);
+  }, [payload?.requestId, payload?.isTestPreview]);
 
   const decide = useCallback(
     (decision: string) => {
@@ -126,7 +170,62 @@ export const ApprovalApp: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [payload, decide]);
 
-  if (!payload || !view) {
+  const reportWindowHeight = useCallback(
+    (force = false) => {
+      if (!payload) return;
+      const content = contentRef.current;
+      const inner = contentInnerRef.current;
+      const footer = footerRef.current;
+      const dragbar = dragbarRef.current;
+      if (!content || !inner || !footer || !dragbar) return;
+
+      const style = window.getComputedStyle(content);
+      const padTop = Number.parseFloat(style.paddingTop) || 0;
+      const padBottom = Number.parseFloat(style.paddingBottom) || 0;
+      const switcherHeight = switcherRef.current?.offsetHeight ?? 0;
+      // 4px 顶部色条 + 2px 窗口上下边框 + 2px 防次像素取整出滚动条
+      const desiredHeight = Math.ceil(
+        4 + dragbar.offsetHeight + switcherHeight + padTop + inner.offsetHeight + padBottom + footer.offsetHeight + 4
+      );
+      const prev = lastReportedHeightRef.current;
+      if (!force && prev && prev.requestId === payload.requestId && Math.abs(prev.height - desiredHeight) < 2) {
+        return;
+      }
+      lastReportedHeightRef.current = { requestId: payload.requestId, height: desiredHeight };
+      void window.geminiHub.resizeApprovalWindow?.(payload.requestId, desiredHeight);
+    },
+    [payload]
+  );
+
+  useLayoutEffect(() => {
+    if (!activePayload) return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      reportWindowHeight(true);
+      raf2 = window.requestAnimationFrame(() => {
+        reportWindowHeight(false);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [activePayload, locale, reportWindowHeight]);
+
+  useEffect(() => {
+    if (!activePayload) return;
+    const inner = contentInnerRef.current;
+    const footer = footerRef.current;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      reportWindowHeight(false);
+    });
+    observer.observe(inner);
+    if (footer) observer.observe(footer);
+    return () => observer.disconnect();
+  }, [activePayload?.requestId, reportWindowHeight]);
+
+  if (!activePayload || !view) {
     return (
       <div className="approval-shell" style={{ justifyContent: "center", alignItems: "center" }}>
         <span style={{ color: "var(--text-dim)", fontSize: 13 }}>{translate(locale, "approval.waiting")}</span>
@@ -134,14 +233,14 @@ export const ApprovalApp: React.FC = () => {
     );
   }
 
-  const badge = { label: badgeLabel(locale, payload.operationType), cls: BADGE_CLASSES[payload.operationType] };
-  const progressPct = Math.max(0, Math.min(100, (remaining / view.timeoutSeconds) * 100));
-  const actionLabel = payload.isTestPreview
-    ? translate(locale, "approval.preview.actionLabel")
-    : payload.actionLabel;
-  const detail = payload.isTestPreview
-    ? translate(locale, "approval.preview.detail")
-    : payload.detail;
+  const isPreview = Boolean(activePayload.isTestPreview);
+  const badge = {
+    label: badgeLabel(locale, activePayload.operationType),
+    cls: BADGE_CLASSES[activePayload.operationType],
+  };
+  const progressPct = isPreview ? 100 : Math.max(0, Math.min(100, (remaining / view.timeoutSeconds) * 100));
+  const actionLabel = activePayload.actionLabel;
+  const detail = activePayload.detail;
   const denyOption = view.options.find((opt) => opt.id === "deny");
   const allowOptions = view.options.filter((opt) => opt.id !== "deny");
   const activeOption =
@@ -149,12 +248,17 @@ export const ApprovalApp: React.FC = () => {
 
   return (
     <div className="approval-shell">
-      <div className={`approval-accent ${payload.operationType}`} />
-      <div className="approval-dragbar">
+      <div className={`approval-accent ${activePayload.operationType}`} />
+      <div className="approval-dragbar" ref={dragbarRef}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <span className={`pill ${badge.cls}`}>{badge.label}</span>
-          {payload.projectName && (
-            <span className="pill pill-muted">{translate(locale, "approval.projectPill", { name: payload.projectName })}</span>
+          {isPreview && (
+            <span className="pill pill-blue">{translate(locale, "approval.preview.badge")}</span>
+          )}
+          {activePayload.projectName && (
+            <span className="pill pill-muted">
+              {translate(locale, "approval.projectPill", { name: activePayload.projectName })}
+            </span>
           )}
           {view.pairingTag && (
             <span className="pill pill-muted" title={translate(locale, "approval.pairingTitle")}>
@@ -167,27 +271,53 @@ export const ApprovalApp: React.FC = () => {
         </button>
       </div>
 
-      <div className="approval-content">
+      {isPreview && (
+        <div
+          className="approval-preview-switcher"
+          ref={switcherRef}
+          role="tablist"
+          aria-label={translate(locale, "approval.preview.switchLabel")}
+        >
+          <span className="approval-preview-switch-label">{translate(locale, "approval.preview.switchLabel")}</span>
+          <div className="approval-preview-switch-tabs">
+            {APPROVAL_PREVIEW_SCENARIOS.map((scenario) => (
+              <button
+                key={scenario}
+                type="button"
+                role="tab"
+                aria-selected={previewScenario === scenario}
+                className={`approval-preview-tab ${previewScenario === scenario ? "is-active" : ""}`}
+                onClick={() => setPreviewScenario(scenario)}
+              >
+                {badgeLabel(locale, scenario)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="approval-content" ref={contentRef}>
+        <div className="approval-content-inner" ref={contentInnerRef}>
         <div>
           <div className="approval-action-title">{actionLabel}</div>
-          <div className="mono-box approval-target-box">{payload.targetPath}</div>
+          <div className="mono-box approval-target-box">{activePayload.targetPath}</div>
         </div>
 
         {detail && <div className="approval-detail-box">{detail}</div>}
 
-        {payload.commandPreview && (
+        {activePayload.commandPreview && (
           <div className="preview-box approval-preview-box" style={{ color: "#fda4af", fontWeight: 600 }}>
-            $ {payload.commandPreview}
+            $ {activePayload.commandPreview}
           </div>
         )}
 
-        {payload.argsPreview && (
-          <pre className="preview-box approval-preview-box approval-args-preview">{payload.argsPreview}</pre>
+        {activePayload.argsPreview && (
+          <pre className="preview-box approval-preview-box approval-args-preview">{activePayload.argsPreview}</pre>
         )}
 
-        {payload.diffPreview && (
+        {activePayload.diffPreview && (
           <div className="preview-box approval-preview-box">
-            {payload.diffPreview.split("\n").map((line, i) => {
+            {activePayload.diffPreview.split("\n").map((line, i) => {
               const cls = line.startsWith("+")
                 ? "diff-add"
                 : line.startsWith("-")
@@ -204,7 +334,13 @@ export const ApprovalApp: React.FC = () => {
           </div>
         )}
 
-        <details className="approval-details">
+        <details
+          key={`${activePayload.requestId}-${activePayload.operationType}`}
+          className="approval-details"
+          onToggle={() => {
+            window.requestAnimationFrame(() => reportWindowHeight(false));
+          }}
+        >
           <summary className="approval-details-summary">
             {translate(locale, "approval.detailsSummary")}
           </summary>
@@ -251,29 +387,41 @@ export const ApprovalApp: React.FC = () => {
             </div>
           </div>
         </details>
+        </div>
       </div>
 
-      <div className="approval-footer">
+      <div className="approval-footer" ref={footerRef}>
         <div className="approval-countdown-row">
-          <span>{formatApprovalCountdownLabel(remaining, view.timeoutSeconds, locale)}</span>
-          <span className="approval-countdown-hint">{translate(locale, "approval.countdownHint")}</span>
+          <span>
+            {isPreview
+              ? translate(locale, "approval.preview.countdownLabel", { limit: view.timeoutSeconds })
+              : formatApprovalCountdownLabel(remaining, view.timeoutSeconds, locale)}
+          </span>
+          <span className="approval-countdown-hint">
+            {isPreview
+              ? translate(locale, "approval.preview.countdownHint")
+              : translate(locale, "approval.countdownHint")}
+          </span>
         </div>
         <div className="countdown-track">
-          <div className="countdown-fill" style={{ width: `${progressPct}%` }} />
+          <div
+            className={`countdown-fill ${isPreview ? "is-preview" : ""}`}
+            style={{ width: `${progressPct}%` }}
+          />
         </div>
 
-        {activeOption && (
+        {isPreview && activeOption && (
           <div className="approval-hover-hint" aria-live="polite">
             <span className="approval-hover-hint-tag">{activeOption.label}</span>
             <span className="approval-hover-hint-text">{activeOption.impact}</span>
           </div>
         )}
 
-        <div className="approval-action-bar">
+        <div className={`approval-action-bar ${allowOptions.length === 1 ? "is-binary" : ""}`}>
           {denyOption && (
             <button
               type="button"
-              className={buttonVisualClass(denyOption)}
+              className={buttonVisualClass(denyOption, allowOptions.length)}
               onMouseEnter={() => setActiveOptionId(denyOption.id)}
               onFocus={() => setActiveOptionId(denyOption.id)}
               onClick={() => decide(denyOption.id)}
@@ -282,20 +430,18 @@ export const ApprovalApp: React.FC = () => {
               <kbd className="approval-kbd">Esc</kbd>
             </button>
           )}
-          <div className="approval-action-allow-group">
-            {allowOptions.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                className={buttonVisualClass(option)}
-                onMouseEnter={() => setActiveOptionId(option.id)}
-                onFocus={() => setActiveOptionId(option.id)}
-                onClick={() => decide(option.id)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
+          {allowOptions.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              className={buttonVisualClass(option, allowOptions.length)}
+              onMouseEnter={() => setActiveOptionId(option.id)}
+              onFocus={() => setActiveOptionId(option.id)}
+              onClick={() => decide(option.id)}
+            >
+              {option.label}
+            </button>
+          ))}
         </div>
       </div>
     </div>

@@ -126,6 +126,8 @@ const EXEMPT_OR_CACHE_SOURCES = new Set([
   "mcp_bridge_auto",
   "mcp_bridge_read_auto",
   "mcp_bridge_session",
+  "desktop_control_timed",
+  "desktop_observe_session",
   "skill_whitelist",
   "skill_manual",
   "global_context",
@@ -145,14 +147,42 @@ const PRE_DENY_NO_PROMPT_SOURCES = new Set([
   "redline_custom",
   "project_policy",
   "mcp_bridge_disabled",
+  "mcp_bridge_tool_blocked",
+  "desktop_unavailable",
+  "desktop_frozen",
+  "desktop_protected",
+  "desktop_changed",
+  "desktop_tool_disabled",
+  "desktop_revoked",
+  "desktop_expired",
+  "desktop_stopped",
+  "desktop_disconnected",
+  "desktop_cancelled",
   "skill_disabled",
 ]);
 
 const REDLINE_SOURCES = new Set(["redline", "redline_custom"]);
-const USER_ALLOW_SOURCES = new Set(["allow_once", "allow_session", "allow_forever", "allow_write_30m"]);
+const USER_ALLOW_SOURCES = new Set([
+  "allow_once", "allow_session", "allow_forever", "allow_write_30m",
+  "allow_desktop_control_timed", "allow_desktop_observe_session",
+]);
 const USER_DENY_OR_PROMPT_OUTCOME_SOURCES = new Set(["deny", "timeout", "prompt_error"]);
 
 const SOURCE_LABELS_ZH: Record<string, string> = {
+  desktop_control_timed: "命中临时操控许可",
+  desktop_observe_session: "命中本次会话观察授权",
+  allow_desktop_control_timed: "在审批窗签发临时操控许可",
+  allow_desktop_observe_session: "在审批窗开启本次会话观察",
+  desktop_unavailable: "安全窗口探测未就绪",
+  desktop_frozen: "审批窗可见，桌面调用已暂停",
+  desktop_protected: "目标窗口受保护",
+  desktop_changed: "桌面服务配置或授权已变更",
+  desktop_tool_disabled: "桌面工具已禁用",
+  desktop_revoked: "桌面许可已撤销或被替换",
+  desktop_expired: "临时操控许可已到期",
+  desktop_stopped: "桌面操控已停止",
+  desktop_disconnected: "发起调用的连接或项目授权已失效",
+  desktop_cancelled: "桌面调用已取消",
   project_read_auto: "项目读取策略为自动允许",
   project_write_auto: "项目已开启免确认写入",
   mcp_bridge_auto: "桥接服务全自动放行",
@@ -180,11 +210,26 @@ const SOURCE_LABELS_ZH: Record<string, string> = {
   redline_custom: "命中自定义敏感屏蔽规则",
   project_policy: "项目权限为禁止",
   mcp_bridge_disabled: "桥接服务未启用",
+  mcp_bridge_tool_blocked: "桥接工具调用已拦截",
   skill_disabled: "技能已停用",
   not_decided: "未进入权限判定",
 };
 
 const SOURCE_LABELS_EN: Record<string, string> = {
+  desktop_control_timed: "Timed desktop control grant",
+  desktop_observe_session: "Session observation permission",
+  allow_desktop_control_timed: "Timed desktop control grant issued in the popup",
+  allow_desktop_observe_session: "Session observation enabled in the popup",
+  desktop_unavailable: "Window inspection unavailable",
+  desktop_frozen: "Desktop calls paused while the approval window is visible",
+  desktop_protected: "Target window is protected",
+  desktop_changed: "Desktop service configuration or permission changed",
+  desktop_tool_disabled: "Desktop tool is disabled",
+  desktop_revoked: "Desktop permission was revoked or replaced",
+  desktop_expired: "Timed desktop control grant expired",
+  desktop_stopped: "Desktop control was stopped",
+  desktop_disconnected: "Calling connection or project permission is no longer valid",
+  desktop_cancelled: "Desktop call was cancelled",
   project_read_auto: "Project read policy set to allow without prompt",
   project_write_auto: "Project auto-allow writes enabled",
   mcp_bridge_auto: "Bridge server full-auto allow",
@@ -212,6 +257,7 @@ const SOURCE_LABELS_EN: Record<string, string> = {
   redline_custom: "Matched custom sensitive redline",
   project_policy: "Blocked by project policy",
   mcp_bridge_disabled: "Bridge server disabled",
+  mcp_bridge_tool_blocked: "Bridge tool call blocked",
   skill_disabled: "Skill disabled",
   not_decided: "Did not enter permission decision",
 };
@@ -897,8 +943,11 @@ function buildToolExecutionStep(
   locale: ResolvedLocale
 ): ReplayStep {
   const isEn = locale === "en-US";
+  const desktopBlock = entry.decision?.desktopBlock;
+  const guardStage = entry.decision?.desktopGuardStage;
   const summary =
-    redactReplayText(typeof entry.summary === "string" ? entry.summary : "", locale) ||
+    (desktopBlock ? sourceLabelOf(`desktop_${desktopBlock}`, locale) :
+      redactReplayText(typeof entry.summary === "string" ? entry.summary : "", locale)) ||
     (isEn ? "(no summary recorded)" : "（未记录说明）");
   const isBridge = entry.operationType === "mcp_bridge";
   const title = isEn
@@ -983,7 +1032,16 @@ function buildToolExecutionStep(
     }
     case "not_run": {
       let detail: string;
-      if (source === "not_decided") {
+      if (desktopBlock && guardStage) {
+        const stageLabel = {
+          before_enqueue: isEn ? "Before joining the desktop queue" : "进入桌面队列前",
+          before_approval: isEn ? "Before evaluating desktop approval" : "判定桌面审批前",
+          before_forward: isEn ? "Before upstream dispatch" : "转发上游前",
+        }[guardStage];
+        detail = isEn
+          ? `${stageLabel}, the window guard blocked the call. ${summary}.`
+          : `${stageLabel}，窗口门禁拦截了调用。${summary}。`;
+      } else if (source === "not_decided") {
         detail = isEn
           ? `The request ended before permission evaluation (approvalSource = not_decided), so the tool did not run. Recorded summary: ${summary}`
           : `请求在权限判定前结束（approvalSource = not_decided），工具未执行。历史说明：${summary}`;
@@ -1006,7 +1064,8 @@ function buildToolExecutionStep(
         statusLabel: isEn ? "Not run (skipped)" : "未执行（跳过）",
         basisLabel: isEn ? 'Evidence: execution = "not_run"' : '依据字段：execution = "not_run"',
         detail,
-        evidenceFields: ["execution", "approvalSource", "decision.verdict", "status", "summary"],
+        evidenceFields: ["execution", "approvalSource", "decision.verdict", "status", "summary",
+          ...(desktopBlock && guardStage ? ["decision.desktopBlock", "decision.desktopGuardStage"] : [])],
         unknownNotes: [],
       };
     }
@@ -1019,7 +1078,7 @@ function buildToolExecutionStep(
         detail: isEn
           ? `The request may have been dispatched (or aborted abnormally), so no definite outcome was captured (e.g. bridge timeout or dropped connection). It cannot be treated as succeeded or not run. Recorded summary: ${summary}`
           : `请求可能已转发/开始执行（或处理器异常退出未能确认是否已执行），但本机未获得确定最终结果（如桥接超时后上游仍在运行、连接中断或请求被取消中断），不能当作成功，也不能当作未执行。历史说明：${summary}`,
-        evidenceFields: ["execution", "summary"],
+        evidenceFields: ["execution", ...(desktopBlock ? ["decision.desktopBlock"] : ["summary"])],
         unknownNotes: [
           isEn
             ? "Unable to confirm whether the local or upstream operation completed; check the target state directly."
@@ -1193,6 +1252,9 @@ function buildVerdictTitle(
 
   if (entry.operationType === "mcp_bridge" && hasPermissionAllow) {
     if (entry.execution === "unknown") {
+      if (entry.decision?.desktopBlock) {
+        return isEn ? "Desktop call interrupted, outcome unknown" : "桌面调用已中断，执行结果未知";
+      }
       return isEn ? "Allowed, bridge outcome unknown" : "权限已放行，桥接结果未知";
     }
     if (entry.execution === "failed" || entry.status === "error") {

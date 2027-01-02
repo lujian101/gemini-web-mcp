@@ -36,6 +36,7 @@ import {
   type McpBridgeSnapshot,
 } from "./mcp-bridge.js";
 import { createHubMcpServer, createMcpHttpHandler } from "./mcp-server.js";
+import type { DesktopPermissionsView, DesktopWindowInspector } from "./desktop-control.js";
 import {
   buildMcpServerCard,
   getAppFaviconIco,
@@ -100,7 +101,7 @@ import {
   type PromptModule,
 } from "./prompt-modules.js";
 import { diffLines, type TextDiffResult } from "./text-diff.js";
-import { detectSystemLocale, resolveLocale, type ResolvedLocale } from "./i18n.js";
+import { translate, detectSystemLocale, resolveLocale, type ResolvedLocale } from "./i18n.js";
 
 export interface HubServiceOptions {
   host?: string;
@@ -110,6 +111,9 @@ export interface HubServiceOptions {
   publicBaseUrl?: string | null;
   pairingTtlMs?: number;
   prompter?: ApprovalPrompter;
+  desktopImageDecoder?: import("./desktop-images.js").DesktopImageDecoder;
+  desktopWindowInspector?: DesktopWindowInspector;
+  desktopControlNow?: () => number;
   /** Optional Gemini Web quota adapter (Electron provides the embedded-session adapter). */
   quotaAdapter?: GeminiQuotaAdapter;
   /** Optional override for tests to isolate global skill scanning from the real home directory. */
@@ -211,6 +215,7 @@ export interface HubSnapshot {
   timedWriteGrants: ReturnType<ProjectStore["listTimedWriteGrants"]>;
   skills: SkillSnapshot;
   mcpBridges: McpBridgeSnapshot;
+  desktopPermissions: DesktopPermissionsView;
   activities: ActivityEntry[];
   quota: GeminiQuotaSnapshot | null;
   runtimeEnvironment: RuntimeEnvironmentSnapshot | null;
@@ -277,6 +282,8 @@ export class HubService extends EventEmitter {
   private closing = false;
   private readonly managementPortOverride: number | undefined;
 
+  private readonly desktopImageDecoder: HubServiceOptions["desktopImageDecoder"];
+
   constructor(opts: HubServiceOptions = {}) {
     super();
     this.stateDir = resolveStateDir(opts.stateDir);
@@ -301,11 +308,14 @@ export class HubService extends EventEmitter {
       projectStore: this.projectStore,
       defaultGlobalRoot: opts.defaultGlobalRoot,
     });
+    this.desktopImageDecoder = opts.desktopImageDecoder;
     this.prompter = opts.prompter ?? new WindowsPopupPrompter(undefined, () => this.getResolvedLocale());
     this.mcpBridge = new McpBridgeManager({
       stateDir: this.stateDir,
       discoveryHomeDir: opts.mcpBridgeOptions?.discoveryHomeDir,
       discoveryAppDataDir: opts.mcpBridgeOptions?.discoveryAppDataDir,
+      desktopWindowInspector: opts.desktopWindowInspector,
+      desktopControlNow: opts.desktopControlNow,
       log: this.log,
     });
     this.mcpBridge.on("state-changed", () => {
@@ -956,6 +966,7 @@ export class HubService extends EventEmitter {
 
   setPaused(paused: boolean): void {
     this.paused = paused;
+    if (paused) this.stopDesktopControl();
     this.log(paused ? "hub.paused" : "hub.resumed");
     this.emit("state-changed");
   }
@@ -1187,6 +1198,7 @@ export class HubService extends EventEmitter {
       timedWriteGrants: this.projectStore.listTimedWriteGrants(),
       skills: this.skillStore.getSnapshot(),
       mcpBridges: this.mcpBridge.getSnapshot(),
+      desktopPermissions: this.getDesktopPermissions(),
       activities: this.projectStore.getActivityLog(),
       quota: this.quota?.getSnapshot() ?? null,
       runtimeEnvironment: this.runtimeEnvironmentCache,
@@ -1221,8 +1233,44 @@ export class HubService extends EventEmitter {
   }
 
   private announceAuthChange(): void {
+    this.mcpBridge.retainDesktopPairings(this.authStore.activePairingIds());
     this.scheduleTokenExpiryNotification();
     this.emit("state-changed");
+  }
+
+  getDesktopPermissions(): DesktopPermissionsView {
+    const pairings = this.authStore.activePairingIds();
+    this.mcpBridge.retainDesktopPairings(pairings);
+    return {
+      ...this.mcpBridge.getDesktopPermissions(),
+      pairings: [...pairings].map(id => ({ id, tag: id.slice(0, 8) })),
+    };
+  }
+
+  setDesktopObservation(serverId: string, pairingId: string, enabled: boolean): boolean {
+    if (this.paused || this.closing || !this.authStore.activePairingIds().has(pairingId)) return false;
+    return this.mcpBridge.setDesktopObservation(serverId, pairingId, enabled);
+  }
+
+  revokeDesktopGrant(id: string): boolean {
+    return this.mcpBridge.revokeDesktopGrant(id);
+  }
+
+  emergencyStopDesktop(): void {
+    this.stopDesktopControl();
+    const locale = this.getResolvedLocale();
+    const entry = this.projectStore.recordActivity({
+      tool: "desktop_emergency_stop", operationType: "mcp_bridge",
+      target: translate(locale, "desktop.capsule.title"), waitMs: 0,
+      status: "allowed", execution: "succeeded", approvalSource: "desktop_stopped",
+      summary: translate(locale, "desktop.capsule.stopped"),
+    });
+    this.emit("activity", entry);
+    this.emit("state-changed");
+  }
+
+  stopDesktopControl(): void {
+    this.mcpBridge.stopDesktopControl();
   }
 
   /** Desktop-only single-token revocation; matches RFC 7009 single-token semantics. */
@@ -1271,6 +1319,7 @@ export class HubService extends EventEmitter {
     this.tokenExpiryTimer = setTimeout(() => {
       this.tokenExpiryTimer = null;
       const expired = this.authStore.pruneExpiredTokens() > 0;
+      this.mcpBridge.retainDesktopPairings(this.authStore.activePairingIds());
       this.scheduleTokenExpiryNotification();
       // The 32-bit cap can wake early; only announce when a token actually expired.
       if (expired) this.emit("state-changed");
@@ -1389,9 +1438,16 @@ export class HubService extends EventEmitter {
     );
 
     const mcpHandler = createMcpHttpHandler(
-      (req) =>
-        createHubMcpServer({
-          pairingId: (req as AuthorizedRequest).pairingId,
+      (req) => {
+        const { pairingId, auth } = req as AuthorizedRequest;
+        return createHubMcpServer({
+          pairingId,
+          desktopImageDecoder: this.desktopImageDecoder,
+          isCurrentDesktopCaller: () => {
+            if (this.paused || this.closing || !auth || !pairingId) return false;
+            const access = this.authStore.verifyAccessToken(auth.token);
+            return access.ok && access.record.expiresAt > Date.now() && access.record.pairingId === pairingId;
+          },
           serverBaseUrl: getBaseUrl(req),
           getResolvedLocale: () => this.getResolvedLocale(),
           projectStore: this.projectStore,
@@ -1416,7 +1472,8 @@ export class HubService extends EventEmitter {
             this.emit("state-changed");
           },
           log: this.log,
-        }),
+        });
+      },
       this.log
     );
 
@@ -1508,6 +1565,7 @@ export class HubService extends EventEmitter {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.stopDesktopControl();
     // 先等待进行中的管理端口绑定落定（closing 守卫使其自行关闭新建套接字），再统一关闭剩余管理监听，杜绝晚到赋值泄漏。
     if (this.managementServerStarting) {
       try {
@@ -1536,5 +1594,6 @@ export class HubService extends EventEmitter {
     await new Promise<void>((resolve, reject) => {
       s.close((err) => (err ? reject(err) : resolve()));
     });
+    this.projectStore.flushActivities();
   }
 }

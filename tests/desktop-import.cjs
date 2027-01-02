@@ -56,6 +56,8 @@ async function check() {
     return save(records);
   };
   const commits = [];
+  ipcMain.handle("approval:resize", () => true);
+  ipcMain.handle("hub:desktop-control-probe", () => "available");
   ipcMain.handle("hub:get-snapshot", () => hub.getSnapshot(false));
   ipcMain.handle("hub:get-locale", () => hub.getSnapshot(false).resolvedLocale);
   ipcMain.handle("hub:get-context-preview", (_evt, target) => {
@@ -282,6 +284,9 @@ async function check() {
 
   await click("MCP Bridge");
   await visible("Import Center");
+  await click("Configure desktop control preset");
+  await visible("Disabled tools");
+  await visible("PowerShell");
   await englishNoCjk("mcp bridge view");
   assert.equal(await run(englishNoHorizontalOverflow), true, "English MCP bridge view should not overflow horizontally");
 
@@ -293,6 +298,7 @@ async function check() {
 
   await click("Authorization");
   await visible("Local OAuth Connections");
+  await visible("Timed desktop control grant");
   await englishNoCjk("authorization center view");
   assert.equal(await run(englishNoHorizontalOverflow), true, "English authorization center view should not overflow horizontally");
 
@@ -357,7 +363,50 @@ async function check() {
     !/[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/.test(approvalText),
     "English approval popup should not contain untranslated Chinese",
   );
+  for (const [operationType, expected] of [
+    ["desktop_control", "Temporarily allow control (10 min)"],
+    ["desktop_observe", "Allow observation for this session"],
+  ]) {
+    approvalWindow.webContents.send("approval:prompt", {
+      requestId: operationType, operationType, title: "Desktop", actionLabel: "Fixture",
+      targetPath: "Windows-MCP", detail: "Fixture", timeoutSeconds: 60,
+      allowForever: false, allowWrite30m: false, desktopControlGrantMinutes: 10,
+    });
+    for (let n = 0; n < 60; n++) {
+      if ((await approvalRun(() => document.body.innerText)).includes(expected)) break;
+      await delay(40);
+    }
+    const rendered = await approvalRun(() => document.body.innerText);
+    assert.ok(rendered.includes(expected), rendered);
+    assert.doesNotMatch(rendered, /[\u3400-\u9fff]/);
+    assert.ok(await approvalRun(() => document.body.scrollWidth <= window.innerWidth));
+  }
   approvalWindow.destroy();
+
+  const { capsuleHtml } = await load("../electron/desktop-capsule");
+  const { desktopCapsuleText } = await load("../electron/desktop-capsule-policy");
+  const capsule = new BrowserWindow({
+    show: false, frame: false, focusable: false, width: 388, height: 76,
+    webPreferences: { sandbox: true, preload: path.join(root, "dist/electron/desktop-capsule-preload.cjs") },
+  });
+  await capsule.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(capsuleHtml));
+  for (const lang of ["zh-CN", "en-US"]) {
+    capsule.webContents.send("capsule:update", {
+      ...desktopCapsuleText(lang, null), expiresAt: Date.now() + 600000,
+    });
+    await delay(120);
+    const state = await capsule.webContents.executeJavaScript(
+      "({text:document.body.innerText, fits:document.body.scrollWidth<=innerWidth && document.body.scrollHeight<=innerHeight})"
+    );
+    assert.ok(state.fits, state.text);
+    assert.match(state.text, lang === "en-US" ? /Hotkey unavailable/ : /热键不可用/);
+    assert.match(state.text, /\d+:\d{2}/);
+    assert.equal(capsule.isFocused(), false);
+  }
+  const clickStop = new Promise(resolve => capsule.webContents.ipc.once("capsule:stop", resolve));
+  await capsule.webContents.executeJavaScript("document.querySelector('button').click()");
+  await clickStop;
+  capsule.destroy();
 
   await run(() => {
     const select = document.querySelector(".locale-select");
@@ -515,6 +564,7 @@ async function check() {
   await visible("复制 Agent 自动配置提示词");
 
   await click("MCP 桥接");
+  await visible("配置桌面操控预设");
   await click("导入中心");
   await click("扫描本机应用");
   await visible("可导入 2");
@@ -560,6 +610,7 @@ async function check() {
   assert.ok(disk.servers.every((s) => !s.enabled));
   await click("授权中心");
   await visible("本机 OAuth 连接");
+  await visible("临时操控许可");
   await visible("本机状态不等同于 Google 账户状态");
   assert.equal(
     await run(

@@ -1,6 +1,10 @@
+import { attachDesktopCapsule } from "./desktop-capsule.js";
+import { execFile } from "node:child_process";
+import { DESKTOP_CONTROL_PRESET } from "../core/desktop-control-preset.js";
 import {
   app,
   BrowserWindow,
+  nativeImage,
   Menu,
   Tray,
   clipboard,
@@ -19,6 +23,10 @@ import {
   allowedApprovalOptions,
   normalizeApprovalDecision,
 } from "../core/approval-explanation.js";
+import {
+  buildApprovalPreviewRequest,
+  normalizeApprovalPreviewScenario,
+} from "../core/approval-preview.js";
 import { HubService } from "../core/hub-service.js";
 import { exportReviewedScan, planBridgeImport, type BridgePlanRequest } from "../core/bridge-import.js";
 import type {
@@ -41,12 +49,20 @@ import type { PromptModuleInput, PromptModulePatch } from "../core/prompt-module
 import type { ContextPreviewTarget } from "../core/context-preview.js";
 import { createTrayIcon } from "./tray-icon.js";
 import {
+  MAIN_WINDOW_MIN_HEIGHT,
+  MAIN_WINDOW_MIN_WIDTH,
+  loadWindowState,
+  resolveWindowBounds,
+  saveWindowState,
+} from "./window-state.js";
+import {
   buildTrayDebugNote,
   buildTrayMenuTexts,
   buildTrayQuotaContent,
   buildTrayTooltip,
 } from "./tray-content.js";
 import { ElectronGeminiQuotaAdapter } from "./gemini-quota-session.js";
+import { createDesktopWindowInspector } from "./desktop-window-inspector.js";
 import { DEFAULT_RESOLVED_LOCALE, translate, type ResolvedLocale } from "../core/i18n.js";
 import { GeminiQuotaError } from "../core/gemini-quota.js";
 import { SkillNotFoundError } from "../core/skills.js";
@@ -69,19 +85,32 @@ let debugCdpReachable = false;
 let mainWindow: BrowserWindow | null = null;
 let approvalWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let disposeCapsule: (() => void) | undefined;
 let hub: HubService | null = null;
 let electronPrompter: ElectronPopupPrompter | null = null;
 let isQuitting = false;
 let isPrompting = false;
 let lastSentLocale: ResolvedLocale | null = null;
+let flushWindowState: (() => void) | null = null;
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
   allowedDecisions: ReadonlySet<ApprovalDecision>;
+  isTestPreview?: boolean;
+  applyResize?: (height: number) => void;
 }
 
 const pendingApprovals = new Map<string, PendingApproval>();
+
+function cancelActivePreviewApprovals(): void {
+  for (const [reqId, pending] of [...pendingApprovals.entries()]) {
+    if (!pending.isTestPreview) continue;
+    if (pending.timer) clearTimeout(pending.timer);
+    pendingApprovals.delete(reqId);
+    pending.resolve("deny");
+  }
+}
 
 function currentResolvedLocale(): ResolvedLocale {
   return hub?.getResolvedLocale() ?? DEFAULT_RESOLVED_LOCALE;
@@ -160,7 +189,7 @@ function createPrewarmedApprovalWindow(): BrowserWindow {
       evt.preventDefault();
       // Closing the popup manually counts as deny for any active request.
       for (const [reqId, pending] of pendingApprovals) {
-        clearTimeout(pending.timer);
+        if (pending.timer) clearTimeout(pending.timer);
         pendingApprovals.delete(reqId);
         pending.resolve("deny");
       }
@@ -177,13 +206,25 @@ class ElectronPopupPrompter implements ApprovalPrompter {
   private queue: Promise<unknown> = Promise.resolve();
 
   ask(request: ApprovalPromptRequest): Promise<ApprovalDecision> {
+    if (!request.isTestPreview) {
+      cancelActivePreviewApprovals();
+    }
     return this.runSerialized((askImmediate) => askImmediate(request));
   }
 
   runSerialized<T>(
     task: (askImmediate: (request: ApprovalPromptRequest) => Promise<ApprovalDecision>) => Promise<T>
   ): Promise<T> {
+    cancelActivePreviewApprovals();
     const next = this.queue.then(() => task((request) => this.askNow(request)));
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  askPreview(request: ApprovalPromptRequest): Promise<ApprovalDecision> {
+    // 若已有预览窗在展示，直接替换，避免重复排队；若正在进行真实审批，则排队等待其结束。
+    cancelActivePreviewApprovals();
+    const next = this.queue.then(() => this.askNow(request));
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -206,44 +247,110 @@ class ElectronPopupPrompter implements ApprovalPrompter {
     }
 
     const requestId = randomUUID();
+    const isPreview = Boolean(request.isTestPreview);
     const timeoutSeconds = request.timeoutSeconds ?? 15;
-    const allowedDecisions = new Set<ApprovalDecision>([
-      ...allowedApprovalOptions(request.operationType, request),
-      "timeout",
-    ]);
+    const allowedDecisions = new Set<ApprovalDecision>(
+      isPreview
+        ? ["allow_once", "allow_session", "allow_forever", "allow_write_30m", "deny"]
+        : [...allowedApprovalOptions(request.operationType, request), "timeout"]
+    );
     const settleDecision = (decision: ApprovalDecision): ApprovalDecision =>
-      normalizeApprovalDecision(decision, request.operationType, request);
+      isPreview
+        ? allowedDecisions.has(decision)
+          ? decision
+          : "deny"
+        : normalizeApprovalDecision(decision, request.operationType, request);
 
     const workArea = screen.getPrimaryDisplay().workArea;
-    const width = Math.min(660, workArea.width - 24);
-    const baseHeight = request.operationType === "read" ? 540 : 600;
-    const desiredHeight = Math.max(440, Math.min(baseHeight, workArea.height - 24));
-    const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = Math.round(workArea.y + (workArea.height - desiredHeight) / 2);
-    win.setBounds({ x, y, width, height: desiredHeight });
+    const width = Math.min(680, workArea.width - 24);
+    const maxHeight = Math.max(320, workArea.height - 32);
+    const fallbackHeight = Math.max(
+      280,
+      Math.min(
+        isPreview ? 460 : request.operationType === "read" || request.operationType === "command" ? 360 : 440,
+        maxHeight
+      )
+    );
 
+    // Claim the approval slot in the same turn that observes dispatch idle.
+    let dispatch: Promise<void> | undefined;
+    while ((dispatch = hub?.mcpBridge.pendingDesktopDispatch)) await dispatch;
+    if (isQuitting || win.isDestroyed()) return "deny";
     isPrompting = true;
     refreshTray();
 
     return new Promise<ApprovalDecision>((resolve) => {
-      const timer = setTimeout(() => {
-        pendingApprovals.delete(requestId);
-        isPrompting = false;
-        refreshTray();
-        if (!win.isDestroyed()) win.hide();
-        resolve(settleDecision("timeout"));
-      }, (timeoutSeconds + 2) * 1000);
+      let shown = false;
+      let settled = false;
+
+      const positionAndResize = (rawHeight: number, centerVertically: boolean) => {
+        if (win.isDestroyed()) return;
+        const clampedHeight = Math.max(240, Math.min(Math.ceil(rawHeight), maxHeight));
+        const x = Math.round(workArea.x + (workArea.width - width) / 2);
+        let y: number;
+        if (centerVertically) {
+          y = Math.round(workArea.y + (workArea.height - clampedHeight) / 2);
+        } else {
+          const current = win.getBounds();
+          const minY = workArea.y + 16;
+          const maxY = Math.max(minY, workArea.y + workArea.height - clampedHeight - 16);
+          y = Math.max(minY, Math.min(current.y, maxY));
+        }
+        win.setBounds({ x, y, width, height: clampedHeight });
+      };
+
+      const revealPopup = (height: number) => {
+        if (settled || win.isDestroyed()) return;
+        if (!shown) {
+          shown = true;
+          clearTimeout(revealFallbackTimer);
+          positionAndResize(height, true);
+          win.setAlwaysOnTop(true, "screen-saver");
+          win.show();
+          win.moveTop();
+          win.focus();
+          win.flashFrame(true);
+          shell.beep();
+        } else {
+          positionAndResize(height, false);
+        }
+      };
+
+      const revealFallbackTimer = setTimeout(() => {
+        revealPopup(fallbackHeight);
+      }, 220);
+
+      const timer = isPreview
+        ? null
+        : setTimeout(() => {
+            settled = true;
+            clearTimeout(revealFallbackTimer);
+            pendingApprovals.delete(requestId);
+            isPrompting = false;
+            refreshTray();
+            if (!win.isDestroyed()) win.hide();
+            resolve(settleDecision("timeout"));
+          }, (timeoutSeconds + 2) * 1000);
 
       pendingApprovals.set(requestId, {
         timer,
         allowedDecisions,
+        isTestPreview: isPreview,
+        applyResize: (height: number) => {
+          revealPopup(height);
+        },
         resolve: (decision) => {
+          settled = true;
+          clearTimeout(revealFallbackTimer);
           isPrompting = false;
           refreshTray();
           if (!win.isDestroyed()) win.hide();
           resolve(settleDecision(decision));
         },
       });
+
+      // 先预设目标宽度以便渲染进程按准确宽度折行并测量真实内容高度。
+      positionAndResize(fallbackHeight, true);
 
       win.webContents.send("approval:prompt", {
         ...request,
@@ -252,23 +359,30 @@ class ElectronPopupPrompter implements ApprovalPrompter {
         allowForever: Boolean(request.allowForever),
         allowWrite30m: Boolean(request.allowWrite30m),
       });
-
-      win.setAlwaysOnTop(true, "screen-saver");
-      win.show();
-      win.moveTop();
-      win.focus();
-      win.flashFrame(true);
-      shell.beep();
     });
   }
 }
 
 function createMainWindow(): BrowserWindow {
+  const stateDir = resolveStateDir();
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const displays = [
+    primaryDisplay.workArea,
+    ...screen
+      .getAllDisplays()
+      .filter((d) => d.id !== primaryDisplay.id)
+      .map((d) => d.workArea),
+  ];
+  const initialBounds = resolveWindowBounds(loadWindowState(stateDir), displays);
+
   const win = new BrowserWindow({
-    width: 1280,
-    height: 860,
-    minWidth: 860,
-    minHeight: 580,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    ...(initialBounds.x !== undefined && initialBounds.y !== undefined
+      ? { x: initialBounds.x, y: initialBounds.y }
+      : {}),
+    minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     backgroundColor: "#0d1017",
     autoHideMenuBar: true,
     title: mainWindowTitle(currentResolvedLocale()),
@@ -281,6 +395,38 @@ function createMainWindow(): BrowserWindow {
     },
   });
 
+  if (initialBounds.maximized) {
+    win.maximize();
+  }
+
+  let saveBoundsTimer: ReturnType<typeof setTimeout> | null = null;
+  const writeBoundsNow = () => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    if (win.isDestroyed()) return;
+    const maximized = win.isMaximized();
+    const bounds = win.getNormalBounds();
+    saveWindowState(stateDir, {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      ...(maximized ? { maximized: true } : {}),
+    });
+  };
+  const scheduleBoundsSave = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(writeBoundsNow, 250);
+  };
+  flushWindowState = writeBoundsNow;
+
+  win.on("resize", scheduleBoundsSave);
+  win.on("move", scheduleBoundsSave);
+  win.on("maximize", scheduleBoundsSave);
+  win.on("unmaximize", scheduleBoundsSave);
+
   win.setMenuBarVisibility(false);
   loadWindowEntry(win, "index.html");
   win.webContents.once("did-finish-load", () => {
@@ -288,6 +434,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.on("close", (evt) => {
+    writeBoundsNow();
     if (!isQuitting) {
       evt.preventDefault();
       win.hide();
@@ -1030,6 +1177,26 @@ function registerIpcHandlers(): void {
     return hub.getSnapshot(false);
   });
 
+  ipcMain.handle("hub:desktop-control-probe", () => {
+    if (process.platform !== "win32") return "unsupported";
+    return new Promise<"available" | "unavailable">((resolve) => {
+      execFile(DESKTOP_CONTROL_PRESET.command, ["--version"], {
+        windowsHide: true,
+        timeout: 3000,
+        maxBuffer: 4096,
+      }, (error) => resolve(error ? "unavailable" : "available"));
+    });
+  });
+
+  ipcMain.handle("hub:desktop-observation-set", (_evt, serverId: unknown, pairingId: unknown, enabled: unknown) =>
+    typeof serverId === "string" && typeof pairingId === "string" && typeof enabled === "boolean" &&
+    (hub?.setDesktopObservation(serverId, pairingId, enabled) ?? false)
+  );
+
+  ipcMain.handle("hub:desktop-control-revoke", (_evt, grantId: unknown) =>
+    typeof grantId === "string" && (hub?.revokeDesktopGrant(grantId) ?? false)
+  );
+
   ipcMain.handle("hub:mcp-bridge-add", (_evt, input: McpBridgeServerInput) => {
     if (!hub) return { ok: false, error: "Service not ready" };
     try {
@@ -1288,22 +1455,19 @@ function registerIpcHandlers(): void {
     return err === "";
   });
 
-  ipcMain.handle("hub:test-approval-popup", async () => {
-    if (!hub || !electronPrompter) return { decision: "deny" };
-    const timeoutSeconds = hub.configStore.get().approvalTimeoutSeconds;
+  ipcMain.handle("hub:test-approval-popup", async (_evt, rawScenario?: unknown) => {
+    if (!hub || !electronPrompter) return { decision: "deny", scenario: "read" };
+    const cfg = hub.configStore.get();
     const locale = currentResolvedLocale();
-    const decision = await electronPrompter.ask({
-      operationType: "read",
-      title: translate(locale, "approval.preview.title"),
-      actionLabel: translate(locale, "approval.preview.actionLabel"),
-      targetPath: path.join(hub.stateDir, "example-workspace"),
-      detail: translate(locale, "approval.preview.detail"),
-      timeoutSeconds,
-      allowForever: true,
-      allowWrite30m: false,
-      isTestPreview: true,
+    const scenario = normalizeApprovalPreviewScenario(rawScenario);
+    const request = buildApprovalPreviewRequest(scenario, {
+      locale,
+      timeoutSeconds: cfg.approvalTimeoutSeconds,
+      writeGrantMinutes: cfg.writeGrantMinutes,
+      sampleRootPath: path.join(hub.stateDir, "example-workspace"),
     });
-    return { decision };
+    const decision = await electronPrompter.askPreview(request);
+    return { decision, scenario };
   });
 
   ipcMain.handle("hub:hide-main", () => {
@@ -1339,6 +1503,16 @@ function registerIpcHandlers(): void {
     return hub.getSnapshot(false);
   });
 
+  ipcMain.handle("approval:resize", (_evt, requestId: unknown, height: unknown) => {
+    if (typeof requestId !== "string" || typeof height !== "number" || !Number.isFinite(height)) {
+      return false;
+    }
+    const pending = pendingApprovals.get(requestId);
+    if (!pending?.applyResize) return false;
+    pending.applyResize(height);
+    return true;
+  });
+
   ipcMain.handle("approval:decision", (_evt, requestId: unknown, decision: unknown) => {
     if (typeof requestId !== "string") return false;
     const pending = pendingApprovals.get(requestId);
@@ -1347,7 +1521,7 @@ function registerIpcHandlers(): void {
     if (typeof decision !== "string" || !pending.allowedDecisions.has(decision as ApprovalDecision)) {
       return false;
     }
-    clearTimeout(pending.timer);
+    if (pending.timer) clearTimeout(pending.timer);
     pendingApprovals.delete(requestId);
     pending.resolve(decision as ApprovalDecision);
     return true;
@@ -1373,8 +1547,13 @@ if (!gotLock) {
       systemLocale: app.getLocale(),
       prompter: electronPrompter,
       quotaAdapter,
+      desktopImageDecoder: buffer => nativeImage.createFromBuffer(buffer),
+      desktopWindowInspector: process.platform === "win32" ? createDesktopWindowInspector(() =>
+        isPrompting || Boolean(approvalWindow && !approvalWindow.isDestroyed() && approvalWindow.isVisible())
+      ) : undefined,
     });
 
+    disposeCapsule = attachDesktopCapsule(hub);
     await hub.start();
 
     hub.on("state-changed", () => {
@@ -1413,7 +1592,10 @@ if (!gotLock) {
   let quitCleanupStarted = false;
   let quitCleanupFinished = false;
   app.on("before-quit", (evt) => {
+    disposeCapsule?.();
+    disposeCapsule = undefined;
     isQuitting = true;
+    flushWindowState?.();
     if (!hub || quitCleanupFinished) return;
     evt.preventDefault();
     if (quitCleanupStarted) return;

@@ -26,9 +26,16 @@ import type {
 } from "../types";
 import { useI18n } from "../i18n";
 import type { ResolvedLocale, TranslateFn, TranslationKey } from "../../../src/core/i18n";
+import {
+  loadUiPreferences,
+  saveUiPreferences,
+  sortSkillsEnabledFirst,
+  type PersistedSkillFilter,
+} from "../utils/uiPreferences";
 
 interface Props {
   snapshot: HubSnapshot;
+  isNarrow?: boolean;
   activeProjectId: string | null;
   onSelectActiveProject: (id: string | null) => void;
   focusProjectToken?: number;
@@ -43,7 +50,7 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-type SkillFilter = "all" | "focused" | "global" | "enabled" | "model-invocable" | "manual-only";
+type SkillFilter = PersistedSkillFilter;
 
 const FILTER_OPTIONS: Array<{ value: SkillFilter; labelKey: TranslationKey }> = [
   { value: "all", labelKey: "skills.filter.all" },
@@ -94,6 +101,7 @@ function buildTriggerCommand(skill: SkillItem, t: TranslateFn): string {
 
 export const SkillsView: React.FC<Props> = ({
   snapshot,
+  isNarrow = false,
   activeProjectId,
   onSelectActiveProject,
   focusProjectToken = 0,
@@ -110,8 +118,11 @@ export const SkillsView: React.FC<Props> = ({
   const { t, locale } = useI18n();
   const skills = snapshot.skills;
   const [keyword, setKeyword] = useState("");
-  const [filter, setFilter] = useState<SkillFilter>(focusProjectToken > 0 ? "focused" : "all");
+  const [filter, setFilter] = useState<SkillFilter>(() =>
+    focusProjectToken > 0 ? "focused" : loadUiPreferences().skillsFilter
+  );
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<SkillPreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -127,10 +138,46 @@ export const SkillsView: React.FC<Props> = ({
   const handledFocusTokenRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const applyFilter = (next: SkillFilter) => {
+    setFilter(next);
+    saveUiPreferences({ skillsFilter: next });
+  };
+
+  useEffect(() => {
+    if (!isNarrow) setDrawerOpen(false);
+  }, [isNarrow]);
+
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (isNarrow && drawerOpen && event.key === "Escape") {
+        event.preventDefault();
+        setDrawerOpen(false);
+        return;
+      }
+      const isCtrlK = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k";
+      const active = document.activeElement;
+      const inEditable =
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable);
+      const isSlash =
+        event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !inEditable;
+      if ((isCtrlK || isSlash) && !drawerOpen) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [isNarrow, drawerOpen]);
+
   useEffect(() => {
     if (focusProjectToken > 0 && focusProjectToken !== handledFocusTokenRef.current) {
       handledFocusTokenRef.current = focusProjectToken;
-      setFilter("focused");
+      applyFilter("focused");
       setExpandAllOverride(null);
       if (activeProjectId) {
         const targetId = activeProjectId;
@@ -190,7 +237,7 @@ export const SkillsView: React.FC<Props> = ({
         scope: "global",
         isFocused: false,
         allSkills: globalAll,
-        visibleSkills: globalAll.filter((s) => visibleKeys.has(s.key)),
+        visibleSkills: sortSkillsEnabledFirst(globalAll.filter((s) => visibleKeys.has(s.key))),
       });
     }
 
@@ -225,7 +272,7 @@ export const SkillsView: React.FC<Props> = ({
         projectId,
         isFocused: projectId === activeProjectId,
         allSkills: all,
-        visibleSkills: all.filter((s) => visibleKeys.has(s.key)),
+        visibleSkills: sortSkillsEnabledFirst(all.filter((s) => visibleKeys.has(s.key))),
       });
     }
 
@@ -334,13 +381,17 @@ export const SkillsView: React.FC<Props> = ({
     }
   };
 
-  const handleCopyTrigger = () => {
-    if (!selectedSkill) return;
-    if (!selectedSkill.enabled) {
+  const handleCopyTriggerFor = (skill: SkillItem) => {
+    if (!skill.enabled) {
       onNotify(t("skills.preview.copyTriggerDisabled"));
       return;
     }
-    onCopy(buildTriggerCommand(selectedSkill, t), t("skills.preview.copyTriggerLabel"));
+    onCopy(buildTriggerCommand(skill, t), t("skills.preview.copyTriggerLabel"));
+  };
+
+  const handleCopyTrigger = () => {
+    if (!selectedSkill) return;
+    handleCopyTriggerFor(selectedSkill);
   };
 
   const projectRootCount = skills.roots.filter((r) => r.kind === "project" && r.exists).length;
@@ -524,7 +575,7 @@ export const SkillsView: React.FC<Props> = ({
               ref={searchInputRef}
               className="input"
               autoFocus
-              placeholder={t("skills.search.placeholder")}
+              placeholder={t("skills.search.shortcutPlaceholder")}
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
             />
@@ -543,12 +594,13 @@ export const SkillsView: React.FC<Props> = ({
               </button>
             )}
           </div>
-          <div className="segmented">
+          <div className="skill-filter-chips" role="group" aria-label={t("skills.title")}>
             {FILTER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
+                type="button"
                 className={`segmented-item ${filter === opt.value ? "active" : ""}`}
-                onClick={() => setFilter(opt.value)}
+                onClick={() => applyFilter(opt.value)}
               >
                 {t(opt.labelKey)}
               </button>
@@ -610,7 +662,7 @@ export const SkillsView: React.FC<Props> = ({
           </p>
         </div>
       ) : (
-        <div className="skills-split">
+        <div className={`skills-split${isNarrow ? " is-narrow" : ""}`}>
           <div className="skill-tree">
             {groups.length === 0 ? (
               <div
@@ -722,7 +774,10 @@ export const SkillsView: React.FC<Props> = ({
                             <div
                               key={skill.key}
                               className={`skill-card ${skill.enabled ? (skill.modelInvocable ? "is-enabled" : "is-enabled is-manual") : ""} ${active ? "selected" : ""}`}
-                              onClick={() => setSelectedKey(skill.key)}
+                              onClick={() => {
+                                setSelectedKey(skill.key);
+                                if (isNarrow) setDrawerOpen(true);
+                              }}
                             >
                               <div className="skill-card-head">
                                 <strong className="skill-card-name">{skill.name}</strong>
@@ -783,6 +838,36 @@ export const SkillsView: React.FC<Props> = ({
                                   </span>
                                 )}
                               </div>
+                              <div className="skill-card-quick-actions">
+                                <button
+                                  type="button"
+                                  className="skill-quick-btn"
+                                  title={t("skills.card.copyNameTitle", { name: skill.name })}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onCopy(skill.name, t("skills.card.copyNameLabel"));
+                                  }}
+                                >
+                                  <Copy size={11} />
+                                  <span>{t("skills.card.copyName")}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`skill-quick-btn${skill.enabled ? " is-accent" : ""}`}
+                                  title={
+                                    skill.enabled
+                                      ? t("skills.card.copyTriggerTitle")
+                                      : t("skills.preview.copyTriggerDisabled")
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleCopyTriggerFor(skill);
+                                  }}
+                                >
+                                  <FileText size={11} />
+                                  <span>{t("skills.card.copyTrigger")}</span>
+                                </button>
+                              </div>
                             </div>
                           );
                         })}
@@ -794,6 +879,7 @@ export const SkillsView: React.FC<Props> = ({
             )}
           </div>
 
+          {!isNarrow && (
           <div className="card skill-preview-pane">
             {selectedSkill ? (
               <>
@@ -1130,6 +1216,373 @@ export const SkillsView: React.FC<Props> = ({
               <div className="skill-preview-empty">{t("skills.preview.selectPrompt")}</div>
             )}
           </div>
+          )}
+
+          {isNarrow && drawerOpen && selectedSkill && (
+            <div className="detail-drawer-backdrop" onClick={() => setDrawerOpen(false)}>
+              <aside
+                className="detail-drawer"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t("skills.detailDrawerAria")}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="detail-drawer-header">
+                  <div className="detail-drawer-title-wrap">
+                    <h2 className="detail-drawer-title">{selectedSkill.name}</h2>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost detail-drawer-close"
+                    title={t("drawer.close")}
+                    aria-label={t("drawer.close")}
+                    onClick={() => setDrawerOpen(false)}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <div className="detail-drawer-body">
+                  <div className="card skill-preview-pane is-in-drawer">
+                    <div className="card-header" style={{ marginBottom: 0 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="project-path" title={selectedSkill.filePath}>
+                          {selectedSkill.filePath}
+                        </div>
+                        {selectedSkill.isSymlinkOrJunction && (
+                          <div className="inline-notice inline-notice-amber" style={{ marginTop: 8 }}>
+                            <Link2 size={12} /> {t("skills.preview.linkEntry")}
+                            <code>{selectedSkill.path}</code>
+                            <br />
+                            {t("skills.preview.linkTarget")}
+                            <code>{selectedSkill.linkTarget ?? t("skills.card.unknownTarget")}</code>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="skill-detail-grid">
+                      <div>
+                        <span className="skill-detail-label">{t("skills.preview.keyLabel")}</span>
+                        <button
+                          type="button"
+                          className="skill-copy-line"
+                          title={t("skills.preview.keyCopyTitle")}
+                          onClick={() => onCopy(selectedSkill.key, t("skills.preview.keyLabel"))}
+                        >
+                          <code>{selectedSkill.key}</code> <Copy size={12} />
+                        </button>
+                      </div>
+                      <div>
+                        <span className="skill-detail-label">{t("skills.preview.sourceLabel")}</span>
+                        <span>{skillSourceLabel(selectedSkill, t)}</span>
+                      </div>
+                    </div>
+
+                    <div
+                      className="skill-purpose-summary"
+                      title={selectedSkill.description || t("skills.card.noDesc")}
+                    >
+                      <span className="skill-purpose-label">{t("skills.preview.purposeLabel")}</span>
+                      <p className="skill-purpose-text">
+                        {selectedSkill.description || t("skills.card.noDesc")}
+                      </p>
+                    </div>
+
+                    <div className="skill-props-panel">
+                      <div className="skill-prop-row">
+                        <div className="skill-prop-label">
+                          <strong>{t("skills.preview.enabledTitle")}</strong>
+                          <small>{t("skills.preview.enabledDesc")}</small>
+                        </div>
+                        <div className="skill-prop-controls">
+                          <div
+                            className="segmented"
+                            role="group"
+                            aria-label={t("skills.preview.enabledAria")}
+                          >
+                            <button
+                              type="button"
+                              className={`segmented-item ${selectedSkill.enabled ? "active" : ""}`}
+                              onClick={() => {
+                                if (!selectedSkill.enabled) void onToggleSkill(selectedSkill.key, true);
+                              }}
+                            >
+                              {t("skills.card.enabled")}
+                            </button>
+                            <button
+                              type="button"
+                              className={`segmented-item ${!selectedSkill.enabled ? "active" : ""}`}
+                              onClick={() => {
+                                if (selectedSkill.enabled) void onToggleSkill(selectedSkill.key, false);
+                              }}
+                            >
+                              {t("skills.card.disabled")}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="skill-prop-row">
+                        <div className="skill-prop-label">
+                          <strong>{t("skills.preview.invocableTitle")}</strong>
+                          <small>
+                            <span>
+                              {t("skills.preview.invocableSourcePrefix")}
+                              {selectedSkill.disableModelInvocation
+                                ? t("skills.preview.invocableSourceManual")
+                                : t("skills.preview.invocableSourceAuto")}
+                            </span>
+                            {selectedSkill.modelInvocableOverridden && (
+                              <button
+                                type="button"
+                                className="skill-reset-btn"
+                                title={t("skills.preview.resetDefaultTitle")}
+                                onClick={() => void onSetSkillModelInvocable(selectedSkill.key, null)}
+                              >
+                                {t("skills.preview.resetDefault")}
+                              </button>
+                            )}
+                          </small>
+                        </div>
+                        <div className="skill-prop-controls">
+                          <div
+                            className="segmented"
+                            role="group"
+                            aria-label={t("skills.preview.invocableAria")}
+                          >
+                            <button
+                              type="button"
+                              className={`segmented-item ${selectedSkill.modelInvocable ? "active" : ""}`}
+                              onClick={() => {
+                                if (!selectedSkill.modelInvocable) {
+                                  void onSetSkillModelInvocable(selectedSkill.key, true);
+                                }
+                              }}
+                            >
+                              {t("skills.preview.allowAuto")}
+                            </button>
+                            <button
+                              type="button"
+                              className={`segmented-item ${!selectedSkill.modelInvocable ? "active warn" : ""}`}
+                              onClick={() => {
+                                if (selectedSkill.modelInvocable) {
+                                  void onSetSkillModelInvocable(selectedSkill.key, false);
+                                }
+                              }}
+                            >
+                              {t("skills.preview.manualOnly")}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className={`skill-effect-banner ${
+                          selectedSkill.enabled
+                            ? selectedSkill.modelInvocable
+                              ? "is-auto"
+                              : "is-manual"
+                            : ""
+                        }`}
+                      >
+                        {selectedSkill.enabled &&
+                          selectedSkill.modelInvocable &&
+                          t("skills.preview.effect.enabledAuto")}
+                        {selectedSkill.enabled &&
+                          !selectedSkill.modelInvocable &&
+                          t("skills.preview.effect.enabledManual")}
+                        {!selectedSkill.enabled &&
+                          selectedSkill.modelInvocable &&
+                          t("skills.preview.effect.disabledAuto")}
+                        {!selectedSkill.enabled &&
+                          !selectedSkill.modelInvocable &&
+                          t("skills.preview.effect.disabledManual")}
+                      </div>
+                    </div>
+
+                    <div className="skill-copy-toolbar">
+                      <div className="skill-copy-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={copyingFull}
+                          title={t("skills.preview.copyFullTitle")}
+                          onClick={() => void handleCopyFullText()}
+                        >
+                          <FileText size={13} />{" "}
+                          {copyingFull ? t("skills.preview.copyingFull") : t("skills.preview.copyFull")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={t("skills.preview.copyPathTitle", { path: selectedSkill.filePath })}
+                          onClick={() =>
+                            onCopy(selectedSkill.filePath, t("skills.preview.copyPathLabel"))
+                          }
+                        >
+                          <Copy size={13} /> {t("skills.preview.copyPath")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={
+                            !selectedSkill.enabled
+                              ? t("skills.preview.copyTriggerDisabled")
+                              : t("skills.preview.copyTriggerTitle")
+                          }
+                          onClick={handleCopyTrigger}
+                        >
+                          <Copy size={13} /> {t("skills.preview.copyTrigger")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={t("skills.card.copyNameTitle", { name: selectedSkill.name })}
+                          onClick={() =>
+                            onCopy(selectedSkill.name, t("skills.card.copyNameLabel"))
+                          }
+                        >
+                          <Copy size={13} /> {t("skills.card.copyName")}
+                        </button>
+                      </div>
+                      {!selectedSkill.enabled && (
+                        <div className="inline-notice inline-notice-amber skill-copy-off-hint">
+                          {t("skills.preview.disabledHint")}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className={`skill-preview-body ${previewExpanded ? "is-expanded" : ""}`}>
+                      <div
+                        className="skill-collapse-bar"
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={previewExpanded}
+                        onClick={() => setPreviewExpanded((v) => !v)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setPreviewExpanded((v) => !v);
+                          }
+                        }}
+                      >
+                        <ChevronRight size={14} className="skill-collapse-chevron" />
+                        <FileText size={14} className="skill-collapse-icon" />
+                        <strong className="skill-collapse-title">
+                          {t("skills.preview.bodyTitle", { fileName: selectedSkill.skillFileName })}
+                        </strong>
+                        <span className="skill-collapse-meta">
+                          {previewExpanded
+                            ? preview
+                              ? t("skills.preview.bodyMeta", {
+                                  lines: preview.totalLines,
+                                  size: (preview.sizeBytes / 1024).toFixed(1),
+                                  truncated: preview.truncated
+                                    ? t("skills.preview.bodyTruncated")
+                                    : "",
+                                })
+                              : previewLoading
+                                ? t("skills.preview.loading")
+                                : t("skills.preview.expandHint")
+                            : t("skills.preview.defaultCollapsed")}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost skill-collapse-action"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewExpanded((v) => !v);
+                          }}
+                        >
+                          {previewExpanded ? t("skills.preview.collapse") : t("skills.preview.expand")}
+                        </button>
+                      </div>
+                      {previewExpanded && (
+                        <div className="skill-preview-expanded">
+                          {previewLoading ? (
+                            <div className="skill-preview-empty">{t("skills.preview.loading")}</div>
+                          ) : previewError ? (
+                            <div className="inline-notice inline-notice-rose">{previewError}</div>
+                          ) : (
+                            <pre className="skill-preview-content">
+                              {preview?.content || t("skills.preview.emptyFile")}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className={`skill-attachments ${attachmentsExpanded ? "is-expanded" : ""}`}>
+                      <div
+                        className={`skill-collapse-bar ${selectedSkill.attachments.length === 0 ? "is-static" : ""}`}
+                        role={selectedSkill.attachments.length > 0 ? "button" : undefined}
+                        tabIndex={selectedSkill.attachments.length > 0 ? 0 : undefined}
+                        aria-expanded={
+                          selectedSkill.attachments.length > 0 ? attachmentsExpanded : undefined
+                        }
+                        onClick={() => {
+                          if (selectedSkill.attachments.length > 0) setAttachmentsExpanded((v) => !v);
+                        }}
+                        onKeyDown={(e) => {
+                          if (selectedSkill.attachments.length === 0) return;
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setAttachmentsExpanded((v) => !v);
+                          }
+                        }}
+                      >
+                        {selectedSkill.attachments.length > 0 && (
+                          <ChevronRight size={14} className="skill-collapse-chevron" />
+                        )}
+                        <FolderOpen size={14} className="skill-collapse-icon" />
+                        <strong className="skill-collapse-title">
+                          {t("skills.attachments.title", { count: selectedSkill.attachments.length })}
+                        </strong>
+                        <span className="skill-collapse-meta">
+                          {selectedSkill.attachments.length === 0
+                            ? t("skills.attachments.empty")
+                            : attachmentsExpanded
+                              ? t("skills.attachments.collapseHint")
+                              : t("skills.attachments.expandHint")}
+                        </span>
+                        {selectedSkill.attachments.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost skill-collapse-action"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAttachmentsExpanded((v) => !v);
+                            }}
+                          >
+                            {attachmentsExpanded
+                              ? t("skills.roots.collapse")
+                              : t("skills.attachments.expand")}
+                          </button>
+                        )}
+                      </div>
+                      {attachmentsExpanded && selectedSkill.attachments.length > 0 && (
+                        <div className="skill-attachment-list">
+                          {selectedSkill.attachments.map((rel) => (
+                            <div className="skill-attachment-item" key={rel}>
+                              <code>{rel}</code>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                title={t("skills.attachments.copyTitle")}
+                                onClick={() => onCopy(rel, t("skills.attachments.copyLabel"))}
+                              >
+                                <Copy size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          )}
         </div>
       )}
     </>

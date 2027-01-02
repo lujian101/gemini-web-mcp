@@ -121,6 +121,10 @@ contextBridge.exposeInMainWorld("geminiHub", {
     ipcRenderer.invoke("hub:update-custom-redlines", patterns),
   clearApprovals: () => ipcRenderer.invoke("hub:clear-approvals"),
   mcpBridgeAdd: (input: McpBridgeServerInput) => ipcRenderer.invoke("hub:mcp-bridge-add", input),
+  desktopControlProbe: () => ipcRenderer.invoke("hub:desktop-control-probe"),
+  setDesktopObservation: (serverId: string, pairingId: string, enabled: boolean) =>
+    ipcRenderer.invoke("hub:desktop-observation-set", serverId, pairingId, enabled),
+  revokeDesktopGrant: (grantId: string) => ipcRenderer.invoke("hub:desktop-control-revoke", grantId),
   mcpBridgeUpdate: (id: string, patch: McpBridgeServerPatch) =>
     ipcRenderer.invoke("hub:mcp-bridge-update", id, patch),
   mcpBridgeRemove: (id: string) => ipcRenderer.invoke("hub:mcp-bridge-remove", id),
@@ -154,7 +158,7 @@ contextBridge.exposeInMainWorld("geminiHub", {
   readClipboard: () => ipcRenderer.invoke("hub:read-clipboard"),
   openExternal: (url: string) => ipcRenderer.invoke("hub:open-external", url),
   openStateDir: () => ipcRenderer.invoke("hub:open-state-dir"),
-  testApprovalPopup: () => ipcRenderer.invoke("hub:test-approval-popup"),
+  testApprovalPopup: (scenario?: string) => ipcRenderer.invoke("hub:test-approval-popup", scenario),
   minimizeToTray: () => ipcRenderer.invoke("hub:hide-main"),
   saveGeminiQuotaCookie: (rawInput: string) => ipcRenderer.invoke("hub:gemini-quota-save-cookie", rawInput),
   refreshGeminiQuota: () => ipcRenderer.invoke("hub:gemini-quota-refresh"),
@@ -184,4 +188,6 @@ contextBridge.exposeInMainWorld("geminiHub", {
   },
   submitApprovalDecision: (requestId: string, decision: string) =>
     ipcRenderer.invoke("approval:decision", requestId, decision),
+  resizeApprovalWindow: (requestId: string, height: number) =>
+    ipcRenderer.invoke("approval:resize", requestId, height),
 });

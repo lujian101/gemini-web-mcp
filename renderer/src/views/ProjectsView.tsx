@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -8,8 +8,10 @@ import {
   FileText,
   FolderPlus,
   Save,
+  Search,
   ShieldOff,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import type {
@@ -27,6 +29,7 @@ import type { TranslationKey } from "../../../src/core/i18n";
 
 interface Props {
   snapshot: HubSnapshot;
+  isNarrow?: boolean;
   activeProjectId: string | null;
   onSelectActiveProject: (id: string) => void;
   onOpenSkillsForProject: (id: string) => void;
@@ -63,6 +66,7 @@ function formatBytes(bytes: number | null): string {
 
 export const ProjectsView: React.FC<Props> = ({
   snapshot,
+  isNarrow = false,
   activeProjectId,
   onSelectActiveProject,
   onOpenSkillsForProject,
@@ -84,10 +88,24 @@ export const ProjectsView: React.FC<Props> = ({
   const canLeave = () => !dirty || window.confirm(t("shell.unsavedProjectConfirm"));
   const [saving, setSaving] = useState(false);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [permissionsExpanded, setPermissionsExpanded] = useState(true);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [guidesExpanded, setGuidesExpanded] = useState(false);
   const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isNarrow) setDrawerOpen(false);
+  }, [isNarrow]);
+
+  useEffect(() => {
+    if (!selected) setDrawerOpen(false);
+  }, [selected?.id]);
+
+  const closeDrawer = () => {
+    if (canLeave()) setDrawerOpen(false);
+  };
 
   useEffect(() => {
     if (selected && selected.id !== activeProjectId) {
@@ -129,6 +147,26 @@ export const ProjectsView: React.FC<Props> = ({
       if (event.ctrlKey && event.key.toLowerCase() === "s") {
         event.preventDefault();
         if (dirty && !saving) void handleSave();
+        return;
+      }
+      if (isNarrow && drawerOpen && event.key === "Escape") {
+        event.preventDefault();
+        if (canLeave()) setDrawerOpen(false);
+        return;
+      }
+      const isCtrlK = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k";
+      const active = document.activeElement;
+      const inEditable =
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable);
+      const isSlash = event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !inEditable;
+      if ((isCtrlK || isSlash) && !drawerOpen) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       }
     };
     window.addEventListener("keydown", shortcut);
@@ -174,67 +212,14 @@ export const ProjectsView: React.FC<Props> = ({
     return parts.join("\n\n");
   };
 
-  return (
-    <>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{t("nav.projects")}</h1>
-          <p className="page-desc">{t("projects.desc")}</p>
-        </div>
-        <button className="btn btn-primary" onClick={onAddProject}>
-          <FolderPlus size={16} /> {t("projects.add")}
-        </button>
-      </div>
+  const filteredProjects = snapshot.projects.filter((p) =>
+    (p.name + " " + p.rootPath).toLowerCase().includes(search.trim().toLowerCase())
+  );
 
-      {snapshot.projects.length === 0 ? (
-        <div className="card" style={{ padding: 36, textAlign: "center" }}>
-          <p style={{ color: "var(--text-muted)", marginBottom: 14 }}>{t("projects.empty")}</p>
-          <button className="btn btn-primary" onClick={onAddProject}>
-            <FolderPlus size={15} /> {t("projects.addFirst")}
-          </button>
-        </div>
-      ) : (
-        <div className="projects-split" data-unsaved={dirty}>
-          <div className="project-list">
-            <input className="input" placeholder={t("projects.searchPlaceholder")} type="search" aria-label={t("projects.searchAria")} value={search} onChange={e => setSearch(e.target.value)} />
-            {snapshot.projects.filter(p => (p.name + " " + p.rootPath).toLowerCase().includes(search.trim().toLowerCase())).map((p) => (
-              <button
-                key={p.id}
-                className={`project-item ${selected?.id === p.id ? "selected" : ""}`}
-                onClick={() => { if (selected?.id !== p.id && canLeave()) onSelectActiveProject(p.id); }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <strong style={{ fontSize: 13.5 }}>{p.name}</strong>
-                  {p.readMode === "deny" ? (
-                    <span className="pill pill-rose">{t("projects.mode.read.deny")}</span>
-                  ) : p.readMode === "auto" ? (
-                    <span className="pill pill-blue">{t("projects.pill.readAuto")}</span>
-                  ) : (
-                    <span className="pill pill-muted">{t("projects.pill.readAsk")}</span>
-                  )}
-                </div>
-                <div className="project-path" title={p.rootPath}>
-                  {p.rootPath}
-                </div>
-                {(p.writeMode === "auto" || p.writeRemainingMs > 0) && (
-                  <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {p.writeMode === "auto" ? (
-                      <span className="pill pill-amber">
-                        <Clock size={11} /> {t("projects.pill.writeAuto")}
-                      </span>
-                    ) : (
-                      <span className="pill pill-amber">
-                        <Clock size={11} /> {formatRemainingWrite(p.writeRemainingMs, t)}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </button>
-            ))}
-          </div>
-
-          {selected && (
-            <div className="card project-detail-card">
+  const renderProjectDetail = () => {
+    if (!selected) return null;
+    return (
+      <div className="card project-detail-card">
               <div className="card-header" style={{ marginBottom: 0 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -685,6 +670,158 @@ export const ProjectsView: React.FC<Props> = ({
                   )}
                 </section>
               )}
+            </div>
+    );
+  };
+
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">{t("nav.projects")}</h1>
+          <p className="page-desc">{t("projects.desc")}</p>
+        </div>
+        <button className="btn btn-primary" onClick={onAddProject}>
+          <FolderPlus size={16} /> {t("projects.add")}
+        </button>
+      </div>
+
+      {snapshot.projects.length === 0 ? (
+        <div className="card" style={{ padding: 36, textAlign: "center" }}>
+          <p style={{ color: "var(--text-muted)", marginBottom: 14 }}>{t("projects.empty")}</p>
+          <button className="btn btn-primary" onClick={onAddProject}>
+            <FolderPlus size={15} /> {t("projects.addFirst")}
+          </button>
+        </div>
+      ) : (
+        <div className={`projects-split${isNarrow ? " is-narrow" : ""}`} data-unsaved={dirty}>
+          <div className="project-list">
+            <div className="search-field-wrap">
+              <Search size={14} aria-hidden />
+              <input
+                ref={searchInputRef}
+                className="input"
+                placeholder={t("projects.searchShortcutHint")}
+                type="search"
+                aria-label={t("projects.searchAria")}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="search-field-clear"
+                  title={t("projects.searchClear")}
+                  aria-label={t("projects.searchClear")}
+                  onClick={() => {
+                    setSearch("");
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+            {filteredProjects.map((p) => {
+              const handleSelect = () => {
+                if (selected?.id !== p.id) {
+                  if (!canLeave()) return;
+                  onSelectActiveProject(p.id);
+                }
+                if (isNarrow) setDrawerOpen(true);
+              };
+              return (
+                <div
+                  key={p.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`project-item ${selected?.id === p.id ? "selected" : ""}`}
+                  title={t("projects.detailOpenTitle")}
+                  onClick={handleSelect}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleSelect();
+                    }
+                  }}
+                >
+                  <div className="project-item-top">
+                    <strong className="project-item-name">{p.name}</strong>
+                    {p.readMode === "deny" ? (
+                      <span className="pill pill-rose">{t("projects.mode.read.deny")}</span>
+                    ) : p.readMode === "auto" ? (
+                      <span className="pill pill-blue">{t("projects.pill.readAuto")}</span>
+                    ) : (
+                      <span className="pill pill-muted">{t("projects.pill.readAsk")}</span>
+                    )}
+                  </div>
+                  <div className="project-path" title={p.rootPath}>
+                    {p.rootPath}
+                  </div>
+                  <div className="project-item-footer">
+                    <div className="project-item-tags">
+                      {(p.writeMode === "auto" || p.writeRemainingMs > 0) && (
+                        p.writeMode === "auto" ? (
+                          <span className="pill pill-amber">
+                            <Clock size={11} /> {t("projects.pill.writeAuto")}
+                          </span>
+                        ) : (
+                          <span className="pill pill-amber">
+                            <Clock size={11} /> {formatRemainingWrite(p.writeRemainingMs, t)}
+                          </span>
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm project-quick-copy-btn"
+                      title={t("projects.quickCopyTitle")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCopy(
+                          t("projects.quickstart.mcpText", { path: p.rootPath }),
+                          t("projects.quickstart.mcpCopyLabel")
+                        );
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>{t("projects.quickCopyBtn")}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {!isNarrow && renderProjectDetail()}
+
+          {isNarrow && drawerOpen && selected && (
+            <div className="detail-drawer-backdrop" onClick={closeDrawer}>
+              <aside
+                className="detail-drawer"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t("projects.detailDrawerAria")}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="detail-drawer-header">
+                  <div className="detail-drawer-title-wrap">
+                    <h2 className="detail-drawer-title">{selected.name}</h2>
+                    {dirty && <span className="pill pill-amber">{t("projects.unsaved")}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost detail-drawer-close"
+                    title={t("drawer.close")}
+                    aria-label={t("drawer.close")}
+                    onClick={closeDrawer}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <div className="detail-drawer-body">{renderProjectDetail()}</div>
+              </aside>
             </div>
           )}
         </div>

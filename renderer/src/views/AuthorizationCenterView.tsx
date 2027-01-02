@@ -21,6 +21,7 @@ import type {
 import { useI18n } from "../i18n";
 import type { TranslateFn, TranslationKey } from "../../../src/core/i18n";
 import { AuthorizationGrantsPanel } from "./AuthorizationGrantsPanel";
+import { TimedDesktopGrantPanel } from "./DesktopPermissionsPanel";
 
 const GOOGLE_CONNECTIONS_URL = "https://myaccount.google.com/connections";
 
@@ -608,6 +609,7 @@ export const AuthorizationCenterView: React.FC<Props> = ({
         )}
       </div>
 
+      <TimedDesktopGrantPanel snapshot={snapshot} />
       <AuthorizationGrantsPanel
         snapshot={snapshot}
         onRevokeDirectoryGrant={onRevokeDirectoryGrant}

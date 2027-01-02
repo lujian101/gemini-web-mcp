@@ -16,7 +16,9 @@ import type {
   ApprovalPromptRequest,
   ApprovalPrompter,
 } from "../src/approval/popup.js";
-import { HubService } from "../src/core/hub-service.js";
+import { HubService, type HubServiceOptions } from "../src/core/hub-service.js";
+import { buildActivityReplay } from "../src/core/activity-replay.js";
+import { explainActivity } from "../renderer/src/activityExplanation.js";
 import {
   MASKED_SECRET_VALUE,
   McpBridgeBusyError,
@@ -82,6 +84,12 @@ async function waitFor(check: () => boolean, timeoutMs = 4000): Promise<boolean>
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
   return check();
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(callback => { resolve = callback; });
+  return { promise, resolve };
 }
 
 function readEvents(filePath: string): FixtureEvent[] {
@@ -204,7 +212,11 @@ describe("gemini-web-mcp MCP bridge phase 2", () => {
     return dir;
   }
 
-  function writeStdioFixture(dir: string): { scriptPath: string; eventLog: string } {
+  function writeStdioFixture(
+    dir: string,
+    desktopTools = false,
+    extraDesktopTools: string[] = []
+  ): { scriptPath: string; eventLog: string } {
     const scriptPath = path.join(dir, "fixture-stdio-server.mjs");
     const eventLog = path.join(dir, "fixture-events.jsonl");
     const source = `
@@ -225,9 +237,12 @@ server.registerTool("read_status", {
   description: "Read fixture status",
   annotations: { readOnlyHint: true },
   inputSchema: { query: z.string().optional() },
-}, async ({ query }) => ({
+}, async ({ query }) => {
+  record({ tool: "read_status", phase: "call", at: Date.now() });
+  return {
   content: [{ type: "text", text: "read-ok:" + (query ?? "none") + ":token-len=" + (process.env.FIXTURE_TOKEN ?? "").length }],
-}));
+  };
+});
 
 server.registerTool("write_note", {
   description: "Write a note without readOnlyHint",
@@ -282,13 +297,44 @@ server.registerTool("empty_result", {
 }, async () => ({ content: [] }));
 
 process.on("exit", () => record({ tool: "process", phase: "exit", at: Date.now() }));
+for (const name of ${JSON.stringify(desktopTools ? ["PowerShell", "Snapshot", "Click", "FutureTool", ...extraDesktopTools] : [])}) {
+  server.registerTool(name, { annotations: { readOnlyHint: name !== "Snapshot" } }, async () => {
+    record({ tool: name, phase: "call", at: Date.now() });
+    return { content: [{ type: "text", text: name }, ...(name === "Snapshot"
+      ? [{ type: "image", mimeType: "image/png", data: "c2NyZWVuLWRhdGE=" }, { type: "text", text: "private-fake-screen-content" }]
+      : [])] };
+  });
+}
+if (${desktopTools}) {
+  server.registerTool("SlowClick", { inputSchema: { tag: z.string() } }, async ({ tag }, { signal }) => {
+    record({ tool: "SlowClick", phase: "start", tag, at: Date.now() });
+    await new Promise(resolve => {
+      const timer = setInterval(() => {
+        if (!fs.existsSync(eventLog + ".release")) return;
+        clearInterval(timer);
+        resolve();
+      }, 10);
+      signal.addEventListener("abort", () => {
+        clearInterval(timer);
+        record({ tool: "SlowClick", phase: "abort", tag, at: Date.now() });
+        resolve();
+      }, { once: true });
+    });
+    record({ tool: "SlowClick", phase: "end", tag, at: Date.now() });
+    return { content: [{ type: "text", text: "finished" }] };
+  });
+}
 await server.connect(new StdioServerTransport());
 `;
     fs.writeFileSync(scriptPath, source, "utf8");
     return { scriptPath, eventLog };
   }
 
-  function createHub(prompter: ApprovalPrompter, stateDir = makeTempDir()): HubService {
+  function createHub(
+    prompter: ApprovalPrompter,
+    stateDir = makeTempDir(),
+    desktopOptions: Pick<HubServiceOptions, "desktopWindowInspector" | "desktopControlNow"> = {}
+  ): HubService {
     const hub = new HubService({
       port: 0,
       stateDir,
@@ -296,10 +342,28 @@ await server.connect(new StdioServerTransport());
       prompter,
       defaultGlobalRoot: path.join(stateDir, "empty-skills"),
       log: () => undefined,
+      ...desktopOptions,
     });
     hubs.push(hub);
     return hub;
   }
+
+  async function addDesktopFixture(hub: HubService, id: string) {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir(), true);
+    hub.mcpBridge.addServer({
+      id, name: id, transport: "stdio", command: process.execPath,
+      args: [scriptPath], env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog },
+      desktopControl: { defaultMinutes: 1 }, exposeFlat: true,
+    });
+    await hub.mcpBridge.setServerEnabled(id, true);
+    return eventLog;
+  }
+
+  const safeDesktopWindow = () => ({
+    approvalVisible: false,
+    hubWindows: [],
+    foreground: { processName: "notepad.exe", title: "Untitled" },
+  });
 
   async function startMockHttpMcp(beforeList?: () => Promise<void>, onCall?: (tenant: string, topic: string) => void): Promise<{ url: string; seenTokens: string[] }> {
     const seenTokens: string[] = [];
@@ -816,6 +880,452 @@ await server.connect(new StdioServerTransport());
     }
   });
 
+  it("blocks configured tools at the gateway, known flat name and upstream entry after refresh", async () => {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir());
+    const prompter = new QueuePrompter();
+    const hub = createHub(prompter);
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    hub.mcpBridge.addServer({
+      id: "fixture", name: "Fixture", transport: "stdio", command: process.execPath,
+      args: [scriptPath], env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog },
+      exposeFlat: true, approvalPolicy: "auto",
+    });
+    await hub.mcpBridge.setServerEnabled("fixture", true);
+    const flatName = "mcp__fixture__read_status";
+    expect((await mcpRpc(baseUrl, token, 1, "tools/list")).result?.tools?.map(t => t.name)).toContain(flatName);
+
+    await hub.mcpBridge.updateServer("fixture", { disabledTools: [" read_status ", "read_status", " "] });
+    expect(hub.mcpBridge.getSnapshot().servers[0].disabledTools).toEqual(["read_status"]);
+    expect(await hub.mcpBridge.testServerConnection("fixture")).toMatchObject({ ok: true, toolsCount: 5 });
+    expect((await callGatewayTool(baseUrl, token, 2, "list_bridged_tools")).data.count).toBe(5);
+    const names = (await mcpRpc(baseUrl, token, 3, "tools/list")).result?.tools?.map(t => t.name);
+    expect(names).not.toContain(flatName);
+    expect(names).toHaveLength(18);
+
+    for (const [name, args] of [
+      ["call_bridged_tool", { server: "fixture", tool: "read_status" }],
+      [flatName, {}],
+    ] as const) {
+      const result = await callGatewayTool(baseUrl, token, 4, name, args);
+      expect(result.isError).toBe(true);
+      expect(result.data.status).toBe("disabled");
+      expect(hub.projectStore.getActivityLog()[0]).toMatchObject({
+        status: "blocked", decision: { verdict: "denied" }, execution: "not_run",
+      });
+    }
+    await expect(hub.mcpBridge.callTool("fixture", "read_status")).rejects.toThrow(/禁用/);
+    expect(prompter.calls).toHaveLength(0);
+    expect(readEvents(eventLog).filter(event => event.tool === "read_status")).toHaveLength(0);
+  });
+
+  it("enforces the managed desktop policy on save, reload and both public call routes", async () => {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir(), true);
+    const stateDir = makeTempDir();
+    const prompter = new QueuePrompter();
+    const hub = createHub(prompter, stateDir);
+    hub.mcpBridge.addServer({
+      id: "desktop", name: "Desktop fixture", transport: "stdio", command: process.execPath,
+      args: [scriptPath], env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog },
+      desktopControl: { defaultMinutes: 12 },
+      exposeFlat: true, approvalPolicy: "auto", readOnlyTools: ["FutureTool"],
+      disabledTools: [" PowerShell ", "read_status"], concurrencyMode: "parallel",
+    });
+    expect(hub.mcpBridge.getSnapshot().servers[0]).toMatchObject({
+      enabled: false, approvalPolicy: "ask", concurrencyMode: "serialized",
+      desktopControl: { defaultMinutes: 12 },
+      disabledTools: ["PowerShell", "read_status", "FileSystem", "Registry", "Process"],
+    });
+    await hub.mcpBridge.updateServer("desktop", { approvalPolicy: "auto", disabledTools: [] });
+    const file = path.join(stateDir, "mcp-bridges.json");
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(saved.servers[0]).toMatchObject({ approvalPolicy: "ask", desktopControl: { defaultMinutes: 12 } });
+    saved.servers[0].approvalPolicy = "auto";
+    saved.servers[0].disabledTools = [];
+    saved.servers[0].desktopControl.grant = { pairingId: "fake" };
+    fs.writeFileSync(file, JSON.stringify(saved), "utf8");
+
+    const reloaded = createHub(prompter, stateDir);
+    expect(reloaded.mcpBridge.getSnapshot().servers[0]).toMatchObject({
+      approvalPolicy: "ask", disabledTools: ["PowerShell", "FileSystem", "Registry", "Process"],
+    });
+    expect(reloaded.mcpBridge.getSnapshot().servers[0].desktopControl).toEqual({ defaultMinutes: 12 });
+    const baseUrl = `http://127.0.0.1:${await reloaded.start()}`;
+    const token = await completeOAuthFlow(baseUrl, reloaded.createPairingWindow().code);
+    await reloaded.mcpBridge.setServerEnabled("desktop", true);
+    const catalog = await callGatewayTool(baseUrl, token, 1, "list_bridged_tools");
+    const [{ tools }] = catalog.data.servers as Array<{ tools: Array<{ tool: string; effectiveReadOnly: boolean }> }>;
+    expect(tools.find(tool => tool.tool === "PowerShell")).toBeUndefined();
+    for (const [name, observed] of [["Snapshot", true], ["Click", false], ["FutureTool", false]] as const) {
+      expect(tools.find(tool => tool.tool === name)?.effectiveReadOnly).toBe(observed);
+      const res = await callGatewayTool(baseUrl, token, 2, "call_bridged_tool", { server: "desktop", tool: name });
+      expect(res.isError).toBe(true);
+    }
+    const flat = await callGatewayTool(baseUrl, token, 3, "mcp__desktop__Click");
+    expect(flat.isError).toBe(true);
+    expect(flat.data.status).toBe("blocked");
+    expect((await callGatewayTool(baseUrl, token, 4, "call_bridged_tool", {
+      server: "desktop", tool: "PowerShell",
+    })).data.status).toBe("disabled");
+    expect(prompter.calls).toHaveLength(0);
+    expect(readEvents(eventLog).filter(event => event.phase === "call")).toHaveLength(0);
+  });
+
+  it("stops an active desktop operation immediately and audits the emergency stop", async () => {
+    const prompter = new QueuePrompter();
+    prompter.enqueue("allow_desktop_control_timed");
+    const hub = createHub(prompter, makeTempDir(), { desktopWindowInspector: safeDesktopWindow });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const events = await addDesktopFixture(hub, "desk");
+    const running = callGatewayTool(baseUrl, token, 1, "call_bridged_tool", {
+      server: "desk", tool: "SlowClick", arguments: { tag: "kill" },
+    });
+    expect(await waitFor(() => readEvents(events).some(event => event.tag === "kill"))).toBe(true);
+    hub.emergencyStopDesktop();
+    expect(hub.getDesktopPermissions().grant).toBeNull();
+    expect((await running).data).toMatchObject({ status: "cancelled", code: "stopped" });
+    expect(await waitFor(() => readEvents(events).some(event => event.phase === "abort"))).toBe(true);
+    expect(hub.projectStore.getActivityLog()).toContainEqual(expect.objectContaining({
+      tool: "desktop_emergency_stop", approvalSource: "desktop_stopped", execution: "succeeded",
+    }));
+  });
+
+  it("separates desktop observation from control and rechecks the window before forwarding", async () => {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir(), true);
+    let approvalVisible = false;
+    const calls: ApprovalPromptRequest[] = [];
+    const hub = createHub({ ask: async (request) => {
+      calls.push(request);
+      if (request.operationType === "desktop_observe") return "allow_desktop_observe_session";
+      approvalVisible = true;
+      return "allow_once";
+    } }, makeTempDir(), { desktopWindowInspector: () => ({
+      ...safeDesktopWindow(), approvalVisible,
+    }) });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    hub.mcpBridge.addServer({
+      id: "desktop", name: "Desktop fixture", transport: "stdio", command: process.execPath,
+      args: [scriptPath], env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog },
+      desktopControl: { defaultMinutes: 12 }, exposeFlat: true,
+    });
+    await hub.mcpBridge.setServerEnabled("desktop", true);
+    const call = (id: number, tool: string) => callGatewayTool(baseUrl, token, id, "call_bridged_tool", { server: "desktop", tool });
+    expect((await call(1, "Snapshot")).data.text).toBe("Snapshot");
+    expect((await callGatewayTool(baseUrl, token, 2, "mcp__desktop__Snapshot")).data.text).toBe("Snapshot");
+    const blockedFrozen = await call(3, "Click");
+    expect(blockedFrozen.data).toMatchObject({ status: "blocked", code: "frozen", retryable: false });
+    expect(calls.map(request => request.operationType)).toEqual(["desktop_observe", "desktop_control"]);
+    expect(readEvents(eventLog).filter(event => event.phase === "call").map(event => event.tool)).toEqual(["Snapshot", "Snapshot"]);
+  });
+
+  it("scopes observation and timed control to the current pairing and bridge, with one expiring grant", async () => {
+    let now = Date.now();
+    const prompter = new QueuePrompter();
+    const hub = createHub(prompter, makeTempDir(), { desktopWindowInspector: safeDesktopWindow, desktopControlNow: () => now });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    await addDesktopFixture(hub, "desk-a");
+    await addDesktopFixture(hub, "desk-b");
+    const tokenA = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const [pairA] = hub.getDesktopPermissions().pairings;
+    expect(hub.setDesktopObservation("desk-a", pairA.id, true)).toBe(true);
+    const tokenB = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    let request = 0;
+    const call = (token: string, server: string, tool: string) =>
+      callGatewayTool(baseUrl, token, ++request, "call_bridged_tool", { server, tool });
+
+    expect((await call(tokenA, "desk-a", "Snapshot")).isError).toBe(false);
+    expect(prompter.calls).toHaveLength(0);
+    expect((await call(tokenB, "desk-a", "Snapshot")).isError).toBe(true);
+    expect((await call(tokenA, "desk-b", "Snapshot")).isError).toBe(true);
+    expect(hub.setDesktopObservation("desk-a", pairA.id, false)).toBe(true);
+    expect((await call(tokenA, "desk-a", "Snapshot")).isError).toBe(true);
+
+    prompter.enqueue("allow_session", "allow_desktop_control_timed");
+    expect((await call(tokenA, "desk-a", "Click")).data.code).toBe("prompt_error");
+    expect((await call(tokenA, "desk-a", "Click")).isError).toBe(false);
+    const a = hub.getSnapshot().desktopPermissions.grant!;
+    expect(a).toMatchObject({ serverId: "desk-a", pairingTag: pairA.tag, expiresAt: now + 60_000 });
+    expect(a).not.toHaveProperty("pairingId");
+    expect((await call(tokenA, "desk-a", "Snapshot")).isError).toBe(false);
+    expect((await call(tokenA, "desk-a", "Click")).isError).toBe(false);
+    expect(prompter.calls).toHaveLength(5);
+    expect((await call(tokenB, "desk-a", "Click")).isError).toBe(true);
+
+    prompter.enqueue("allow_desktop_control_timed");
+    expect((await call(tokenB, "desk-b", "Click")).isError).toBe(false);
+    const b = hub.getSnapshot().desktopPermissions.grant!;
+    expect(b.serverId).toBe("desk-b");
+    expect(hub.revokeDesktopGrant(a.id)).toBe(false);
+    expect((await call(tokenA, "desk-a", "Click")).isError).toBe(true);
+    now += 60_000;
+    expect(hub.getSnapshot().desktopPermissions.grant).toBeNull();
+    expect((await call(tokenB, "desk-b", "Click")).isError).toBe(true);
+
+    prompter.enqueue("allow_desktop_control_timed");
+    expect((await call(tokenB, "desk-b", "Click")).isError).toBe(false);
+    hub.revokeAllTokens();
+    expect(hub.getSnapshot().desktopPermissions.grant).toBeNull();
+    expect(hub.getSnapshot().desktopPermissions.observations).toEqual([]);
+  });
+
+  it("serializes across desktop bridges and records cancellation and observation without leaking payloads", async () => {
+    const prompter = new QueuePrompter();
+    prompter.enqueue("allow_desktop_control_timed", "allow_once");
+    const hub = createHub(prompter, makeTempDir(), { desktopWindowInspector: safeDesktopWindow });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const aEvents = await addDesktopFixture(hub, "desk-a");
+    const bEvents = await addDesktopFixture(hub, "desk-b");
+    const call = (id: number, server: string, tool: string, args = {}) =>
+      callGatewayTool(baseUrl, token, id, "call_bridged_tool", { server, tool, arguments: args });
+
+    const held = call(1, "desk-a", "SlowClick", { tag: "held" });
+    expect(await waitFor(() => readEvents(aEvents).some(event => event.phase === "start"))).toBe(true);
+    const dispatch = hub.mcpBridge.pendingDesktopDispatch;
+    expect(dispatch).toBeDefined();
+    const released = vi.fn();
+    void dispatch?.then(released);
+    const other = call(2, "desk-b", "Click");
+    await new Promise(resolve => setTimeout(resolve, 80));
+    expect(readEvents(bEvents).filter(event => event.phase === "call")).toEqual([]);
+    expect(released).not.toHaveBeenCalled();
+    fs.writeFileSync(aEvents + ".release", "");
+    expect((await held).isError).toBe(false);
+    expect((await other).isError).toBe(false);
+    expect(released).toHaveBeenCalledOnce();
+    expect(hub.mcpBridge.pendingDesktopDispatch).toBeUndefined();
+    fs.unlinkSync(aEvents + ".release");
+    expect(readEvents(aEvents).find(event => event.phase === "end")!.at)
+      .toBeLessThanOrEqual(readEvents(bEvents).find(event => event.phase === "call")!.at);
+
+    expect((await call(3, "desk-a", "Snapshot")).isError).toBe(false);
+    const observation = hub.projectStore.getActivityLog()[0];
+    expect(observation).toMatchObject({ approvalSource: "desktop_control_timed", execution: "succeeded" });
+    expect(observation.responsePreview).toContain("image/png");
+    expect(observation.responsePreview).not.toContain("c2NyZWVuLWRhdGE=");
+    expect(observation.responsePreview).not.toContain("private-fake-screen-content");
+    const replay = buildActivityReplay(observation, "en-US");
+    expect(JSON.stringify(replay)).toContain("Timed desktop control grant");
+    expect(JSON.stringify(explainActivity(observation, "zh-CN"))).toContain("临时操控许可");
+
+    const interrupted = call(4, "desk-a", "SlowClick", { tag: "cancel-me" });
+    expect(await waitFor(() => readEvents(aEvents).some(event => event.tag === "cancel-me"))).toBe(true);
+    const queued = call(5, "desk-a", "Click");
+    await new Promise(resolve => setTimeout(resolve, 80));
+    expect(hub.revokeDesktopGrant(hub.getDesktopPermissions().grant!.id)).toBe(true);
+    expect((await interrupted).data).toMatchObject({ status: "cancelled", code: "revoked" });
+    expect((await queued).data).toMatchObject({ status: "blocked", code: "revoked", retryable: false });
+    expect(await waitFor(() => readEvents(aEvents).some(event => event.tag === "cancel-me" && event.phase === "abort"))).toBe(true);
+    const cancelled = hub.projectStore.getActivityLog().find(entry => entry.execution === "unknown")!;
+    expect(cancelled).toMatchObject({ approvalSource: "desktop_control_timed", decision: { desktopBlock: "revoked" } });
+    expect(JSON.stringify(buildActivityReplay(cancelled, "en-US"))).toContain("revoked or replaced");
+    expect(readEvents(aEvents).filter(event => event.tool === "Click")).toEqual([]);
+
+    prompter.enqueue("allow_desktop_control_timed");
+    const stopped = call(6, "desk-a", "SlowClick", { tag: "stop-me" });
+    expect(await waitFor(() => readEvents(aEvents).some(event => event.tag === "stop-me"))).toBe(true);
+    hub.stopDesktopControl();
+    expect((await stopped).data).toMatchObject({ status: "cancelled", code: "stopped" });
+    expect(await waitFor(() => readEvents(aEvents).some(event => event.tag === "stop-me" && event.phase === "abort"))).toBe(true);
+    expect(hub.getDesktopPermissions().grant).toBeNull();
+  }, 20_000);
+
+  it("rejects a new desktop call immediately while an approval occupies the queue", async () => {
+    let approvalVisible = false;
+    const gate = deferred<ApprovalDecision>();
+    const opened = deferred<void>();
+    const hub = createHub({ ask: async () => {
+      approvalVisible = true;
+      opened.resolve();
+      const answer = await gate.promise;
+      approvalVisible = false;
+      return answer;
+    } }, makeTempDir(), {
+      desktopWindowInspector: () => ({ ...safeDesktopWindow(), approvalVisible }),
+    });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const events = await addDesktopFixture(hub, "desk");
+    const call = (id: number) => callGatewayTool(baseUrl, token, id, "call_bridged_tool", { server: "desk", tool: "Click" });
+    const pending = call(1);
+    await opened.promise;
+    try {
+      const second = call(2);
+      const immediate = await Promise.race([second, new Promise<null>(resolve => setTimeout(() => resolve(null), 500))]);
+      expect(immediate?.data.code).toBe("frozen");
+      const entry = hub.projectStore.getActivityLog()[0];
+      expect(entry).toMatchObject({
+        decision: { desktopBlock: "frozen", desktopGuardStage: "before_enqueue" }, status: "blocked", execution: "not_run",
+      });
+      expect(JSON.stringify(buildActivityReplay(entry, "en-US"))).toContain("approval window is visible");
+      expect(JSON.stringify(explainActivity(entry, "zh-CN"))).toContain("审批窗可见");
+    } finally {
+      gate.resolve("deny");
+      await pending;
+    }
+    expect(readEvents(events).filter(event => event.phase === "call")).toEqual([]);
+  });
+
+  it("blocks protected coordinates, targets and foreground windows without calling the upstream", async () => {
+    const ask = vi.fn(async (): Promise<ApprovalDecision> => "allow_once");
+    let snapshot: import("../src/core/desktop-control.js").DesktopWindowInspection | null = safeDesktopWindow();
+    let finalSnapshot: typeof snapshot | undefined;
+    const hub = createHub({ ask }, makeTempDir(), {
+      desktopWindowInspector: ({ stage }) => stage === "before_enqueue"
+        ? safeDesktopWindow()
+        : Promise.resolve(stage === "before_forward" && finalSnapshot !== undefined ? finalSnapshot : snapshot),
+    });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const events = await addDesktopFixture(hub, "desk");
+    const call = (id: number, args: Record<string, unknown> = {}) =>
+      callGatewayTool(baseUrl, token, id, "call_bridged_tool", { server: "desk", tool: "Click", arguments: args });
+
+    snapshot = { ...safeDesktopWindow(), hubWindows: [{ x: -400, y: -200, width: 100, height: 100 }] };
+    expect((await call(1, { moves: [{ loc: [[0, 0], [-399, -199]] }] })).data.code).toBe("protected");
+    expect((await call(2, { target: { title: "Gemini Web MCP 配对授权 - Microsoft Edge" } })).data.code).toBe("protected");
+    expect((await call(3, { loc: { x: -400, y: -200 } })).data.code).toBe("protected");
+
+    for (const [index, foreground] of [
+      { processName: "chrome.exe", title: "与 Gemini 对话 - Google Chrome" },
+      { processName: "msedge.exe", title: "Gemini Web MCP 配对授权 - Microsoft Edge" },
+      { processName: "Gemini Web MCP.exe", title: "Settings" },
+      null,
+    ].entries()) {
+      snapshot = { ...safeDesktopWindow(), foreground };
+      expect((await call(4 + index)).data.code).toBe(foreground ? "protected" : "unavailable");
+    }
+    expect(ask).not.toHaveBeenCalled();
+    snapshot = safeDesktopWindow();
+    finalSnapshot = null;
+    expect((await call(8)).data.code).toBe("unavailable");
+    finalSnapshot = { ...safeDesktopWindow(), foreground: { processName: "chrome.exe", title: "Google Gemini" } };
+    expect((await call(9)).data.code).toBe("protected");
+    const entry = hub.projectStore.getActivityLog()[0];
+    expect(entry).toMatchObject({ decision: { desktopGuardStage: "before_forward" }, execution: "not_run" });
+    expect(JSON.stringify(buildActivityReplay(entry, "en-US"))).toContain("Before upstream dispatch");
+    expect(JSON.stringify(buildActivityReplay(entry, "zh-CN"))).toContain("转发上游前");
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(readEvents(events).filter(event => event.phase === "call")).toEqual([]);
+  });
+
+  it("drops stale desktop approvals after a tool is disabled and revalidates expiry at dispatch", async () => {
+    let now = Date.now();
+    let expireBeforeSend = false;
+    let protectedTarget = false;
+    const gate = deferred<ApprovalDecision>();
+    const opened = deferred<void>();
+    const asks: ApprovalPromptRequest[] = [];
+    const hub = createHub({ ask: async request => {
+      asks.push(request);
+      if (asks.length === 1) {
+        opened.resolve();
+        return gate.promise;
+      }
+      return "allow_desktop_control_timed";
+    } }, makeTempDir(), {
+      desktopControlNow: () => now,
+      desktopWindowInspector: ({ stage }) => {
+        if (expireBeforeSend && stage === "before_forward") now += 60_000;
+        return { ...safeDesktopWindow(), protectedTarget };
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const eventLog = await addDesktopFixture(hub, "desk");
+    const click = (id: number) => callGatewayTool(baseUrl, token, id, "call_bridged_tool", { server: "desk", tool: "Click" });
+    const pending = click(1);
+    await opened.promise;
+    try {
+      await hub.mcpBridge.updateServer("desk", { disabledTools: ["Click"] });
+    } finally {
+      gate.resolve("allow_desktop_control_timed");
+    }
+    expect((await pending).data.code).toBe("tool_disabled");
+    expect(hub.getDesktopPermissions().grant).toBeNull();
+    expect(readEvents(eventLog).filter(event => event.tool === "Click")).toEqual([]);
+
+    await hub.mcpBridge.updateServer("desk", { disabledTools: [] });
+    protectedTarget = true;
+    expect((await click(2)).data.code).toBe("protected");
+    expect(JSON.stringify(buildActivityReplay(hub.projectStore.getActivityLog()[0], "en-US"))).toContain("Target window is protected");
+    expect(asks).toHaveLength(1);
+    protectedTarget = false;
+    expect((await click(3)).isError).toBe(false);
+    expireBeforeSend = true;
+    expect((await click(4)).data.code).toBe("expired");
+    expect(asks).toHaveLength(2);
+    expect(readEvents(eventLog).filter(event => event.tool === "Click")).toHaveLength(1);
+    expect(hub.getDesktopPermissions().grant).toBeNull();
+  });
+
+  it("clears the desktop observation switch on stop and invalidates an approved request on disconnect", async () => {
+    const gate = deferred<ApprovalDecision>();
+    const opened = deferred<void>();
+    const hub = createHub({ ask: async () => {
+      opened.resolve();
+      return gate.promise;
+    } }, makeTempDir(), { desktopWindowInspector: safeDesktopWindow });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    const eventLog = await addDesktopFixture(hub, "desk");
+    const [pairing] = hub.getDesktopPermissions().pairings;
+    expect(hub.setDesktopObservation("desk", pairing.id, true)).toBe(true);
+    // The explicit stop must publish a new snapshot even without a timed control grant.
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+    const stopped = vi.fn();
+    hub.on("state-changed", stopped);
+    hub.stopDesktopControl();
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+    hub.off("state-changed", stopped);
+    expect(stopped).toHaveBeenCalled();
+    expect(hub.getDesktopPermissions().observations).toEqual([]);
+
+    const click = callGatewayTool(baseUrl, token, 1, "call_bridged_tool", { server: "desk", tool: "Click" });
+    await opened.promise;
+    try {
+      const [connection] = hub.getSnapshot().authConnections.connections;
+      expect(hub.revokeAuthConnection(connection.id)).not.toBeNull();
+    } finally {
+      gate.resolve("allow_desktop_control_timed");
+    }
+    expect((await click).data.code).toBe("disconnected");
+    expect(hub.getDesktopPermissions().grant).toBeNull();
+    expect(hub.setDesktopObservation("desk", pairing.id, true)).toBe(false);
+    expect(readEvents(eventLog).filter(event => event.tool === "Click")).toEqual([]);
+  });
+
+  it("audits a tool disabled while its approval was pending as blocked before forwarding", async () => {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir());
+    let approve!: (decision: ApprovalDecision) => void;
+    const answer = new Promise<ApprovalDecision>(resolve => { approve = resolve; });
+    let notifyPrompt!: () => void;
+    const prompted = new Promise<void>(resolve => { notifyPrompt = resolve; });
+    const hub = createHub({ ask: async () => { notifyPrompt(); return answer; } });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    hub.mcpBridge.addServer({
+      id: "fixture", name: "Fixture", transport: "stdio", command: process.execPath,
+      args: [scriptPath], env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog }, approvalPolicy: "ask",
+    });
+    await hub.mcpBridge.setServerEnabled("fixture", true);
+    const call = callGatewayTool(baseUrl, token, 1, "call_bridged_tool", { server: "fixture", tool: "read_status" });
+    await prompted;
+    try {
+      await hub.mcpBridge.updateServer("fixture", { disabledTools: ["read_status"] });
+    } finally {
+      approve("allow_session");
+    }
+    expect((await call).data.status).toBe("disabled");
+    expect(hub.projectStore.getActivityLog()[0]).toMatchObject({
+      status: "blocked", decision: { verdict: "denied" }, execution: "not_run",
+    });
+    expect(hub.mcpBridge.getSessionGrantsCount()).toBe(0);
+    expect(readEvents(eventLog).filter(event => event.tool === "read_status")).toHaveLength(0);
+  });
+
   it("exposes flat tools with raw upstream JSON Schema and dispatches flat calls through approval", async () => {
     const fixtureDir = makeTempDir();
     const { scriptPath } = writeStdioFixture(fixtureDir);
@@ -876,6 +1386,117 @@ await server.connect(new StdioServerTransport());
     expect(prompter.calls[0].operationType).toBe("mcp_bridge");
     expect(prompter.calls[0].argsPreview).toContain(MASKED_SECRET_VALUE);
     expect(prompter.calls[0].argsPreview).not.toContain("flat-secret-key");
+  });
+
+  it("aligns flat readOnlyHint with effective read-only classification including readOnlyTools whitelist", async () => {
+    const fixtureDir = makeTempDir();
+    const { scriptPath } = writeStdioFixture(fixtureDir);
+    const prompter = new QueuePrompter();
+    const hub = createHub(prompter);
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+
+    hub.mcpBridge.addServer({
+      id: "flatro",
+      name: "Flat RO",
+      transport: "stdio",
+      command: process.execPath,
+      args: [scriptPath],
+      exposeFlat: true,
+      enabled: true,
+      approvalPolicy: "read_auto_write_ask",
+      readOnlyTools: ["write_note"],
+    });
+    await hub.mcpBridge.setServerEnabled("flatro", true);
+
+    const listRes = await mcpRpc(baseUrl, token, 1, "tools/list");
+    const flatByName = new Map((listRes.result?.tools ?? []).map(t => [t.name, t]));
+    expect((flatByName.get("mcp__flatro__read_status") as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint).toBe(true);
+    // Upstream omitted readOnlyHint for write_note, but local readOnlyTools marks it read-only: flat annotation aligns.
+    expect((flatByName.get("mcp__flatro__write_note") as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint).toBe(true);
+    expect((flatByName.get("mcp__flatro__slow_echo") as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint).toBe(false);
+
+    // Upstream declaration stays untouched in hub's own inspection views.
+    const snapshotTool = hub.mcpBridge.getSnapshot().servers.find(s => s.id === "flatro")!
+      .tools.find(t => t.name === "write_note")!;
+    expect(snapshotTool.readOnlyHint).toBe(false);
+    expect(snapshotTool.effectiveReadOnly).toBe(true);
+  });
+
+  it("avoids foreground Gemini false positives for non-window and named App tools and returns non-retryable block guidance", async () => {
+    const { scriptPath, eventLog } = writeStdioFixture(makeTempDir(), true, ["App", "Clipboard", "Notification"]);
+    const asks: ApprovalPromptRequest[] = [];
+    const hub = createHub({
+      ask: async request => {
+        asks.push(request);
+        return "allow_once";
+      },
+    }, makeTempDir(), {
+      desktopWindowInspector: () => ({
+        approvalVisible: false,
+        hubWindows: [{ x: 2400, y: 100, width: 1200, height: 800 }],
+        foreground: { processName: "chrome.exe", title: "Gemini - Google Chrome" },
+        protectedTarget: false,
+      }),
+    });
+    const baseUrl = `http://127.0.0.1:${await hub.start()}`;
+    const token = await completeOAuthFlow(baseUrl, hub.createPairingWindow().code);
+    hub.mcpBridge.addServer({
+      id: "desk",
+      name: "Windows-MCP",
+      transport: "stdio",
+      command: process.execPath,
+      args: [scriptPath],
+      env: { BRIDGE_FIXTURE_EVENT_LOG: eventLog },
+      desktopControl: { defaultMinutes: 10 },
+      approvalPolicy: "ask",
+      exposeFlat: true,
+      disabledTools: ["PowerShell", "FileSystem", "Registry", "Process"],
+    });
+    await hub.mcpBridge.setServerEnabled("desk", true);
+    let seq = 0;
+    const call = (tool: string, args: Record<string, unknown> = {}) =>
+      callGatewayTool(baseUrl, token, ++seq, "call_bridged_tool", { server: "desk", tool, arguments: args });
+
+    // 1. Keyboard/mouse injection while Gemini chat page is foreground: blocked before approval with actionable guidance.
+    const clickBlocked = await call("Click", { loc: [10, 20] });
+    expect(clickBlocked.isError).toBe(true);
+    expect(clickBlocked.data).toMatchObject({
+      status: "blocked", code: "protected", blockDetail: "foreground_gemini",
+      retryable: false, approvalCannotOverride: true,
+    });
+    expect(clickBlocked.data.guidance).toContain("App");
+    expect(clickBlocked.data.guidance).toContain("switch");
+    expect(clickBlocked.data.reason).toContain("当前前台窗口是 Gemini 对话页");
+    expect(asks).toHaveLength(0);
+
+    // 2. Notification (even with "Gemini" in its toast title), clipboard and App switch run without foreground false positives.
+    for (const [tool, args] of [
+      ["Notification", { title: "Gemini", message: "done", app_id: "Test.App" }],
+      ["Clipboard", { mode: "get" }],
+      ["App", { mode: "switch", name: "Notepad" }],
+    ] as const) {
+      const res = await call(tool, args);
+      expect(res.isError, `${tool} should reach upstream`).toBe(false);
+      expect(res.data.text).toBe(tool);
+    }
+    expect(asks).toHaveLength(3);
+    for (const request of asks) {
+      expect(request.detail).toContain("安全红线");
+    }
+
+    // 3. App pointing at protected target, or resizing unnamed active window (Gemini), stays blocked.
+    const appTargetBlocked = await call("App", { mode: "switch", name: "Gemini" });
+    expect(appTargetBlocked.data).toMatchObject({ status: "blocked", code: "protected", blockDetail: "argument_target" });
+    const appResizeBlocked = await call("App", { mode: "resize" });
+    expect(appResizeBlocked.data).toMatchObject({ status: "blocked", code: "protected", blockDetail: "foreground_gemini" });
+    expect(asks).toHaveLength(3);
+
+    const calls = readEvents(eventLog).filter(event => event.phase === "call").map(event => event.tool);
+    expect(calls).toEqual(["Notification", "Clipboard", "App"]);
+    expect(hub.projectStore.getActivityLog()[0]).toMatchObject({
+      status: "blocked", decision: { desktopBlock: "protected" }, execution: "not_run",
+    });
   });
 
   it("enforces read_auto_write_ask with deny, allow_once, allow_session, readOnlyTools whitelist, and grant clearing", async () => {

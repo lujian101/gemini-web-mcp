@@ -161,6 +161,8 @@ export interface ActivityDecision {
   prompt?: ActivityPromptSnapshot;
   /** 本次请求放行后新签发的授权。 */
   issued?: ActivityEffect;
+  desktopBlock?: import("./desktop-control.js").DesktopControlBlockReason;
+  desktopGuardStage?: import("./desktop-control.js").DesktopGuardStage;
 }
 
 /** 判定之后工具是否真的执行。 */

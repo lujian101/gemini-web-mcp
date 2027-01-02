@@ -81,7 +81,7 @@ export function formatQuotaError(
   return formatQuotaErrorText(input, locale, fallbackKey);
 }
 
-const REFUSAL_SUMMARY_KEYS: readonly TranslationKey[] = [
+const LOCALIZED_ACTIVITY_SUMMARY_KEYS: readonly TranslationKey[] = [
   "approval.refusal.timeout.read",
   "approval.refusal.timeout.write",
   "approval.refusal.timeout.command",
@@ -91,6 +91,22 @@ const REFUSAL_SUMMARY_KEYS: readonly TranslationKey[] = [
   "approval.refusal.deny.command",
   "approval.refusal.deny.mcp_bridge",
   "approval.refusal.promptError",
+  "approval.desktop.denied",
+  "approval.desktop.timeout",
+  "desktop.audit.unavailable",
+  "desktop.audit.frozen",
+  "desktop.audit.protected",
+  "desktop.audit.changed",
+  "desktop.audit.tool_disabled",
+  "desktop.audit.revoked",
+  "desktop.audit.expired",
+  "desktop.audit.stopped",
+  "desktop.capsule.stopped",
+  "desktop.audit.disconnected",
+  "desktop.audit.cancelled",
+  "desktop.audit.failed",
+  "desktop.audit.succeeded",
+  "desktop.audit.denied",
 ];
 
 const EXACT_SUMMARY_EN: Record<string, string> = {
@@ -134,7 +150,7 @@ export function formatActivitySummary(summary: string, locale: ResolvedLocale): 
   const trimmed = summary.trim();
   if (!trimmed) return summary;
 
-  for (const key of REFUSAL_SUMMARY_KEYS) {
+  for (const key of LOCALIZED_ACTIVITY_SUMMARY_KEYS) {
     const zh = translate("zh-CN", key);
     const en = translate("en-US", key);
     if (trimmed === zh || trimmed === en) {
@@ -211,6 +227,15 @@ export function formatActivitySummary(summary: string, locale: ResolvedLocale): 
   }
   if ((m = trimmed.match(/^桥接服务「(.+)」未启用，拒绝调用$/))) {
     return `Bridge server "${m[1]}" is disabled; call denied`;
+  }
+  if ((m = trimmed.match(/^桥接服务「(.+)」已禁用工具「(.+)」$/))) {
+    return translate(locale, "bridge.disabledTools.blocked", { server: m[1], tool: m[2] });
+  }
+  if (
+    trimmed === translate("zh-CN", "bridge.desktop.unavailable") ||
+    trimmed === "桌面操控审批与窗口防护尚未接入，已拦截调用"
+  ) {
+    return translate(locale, "bridge.desktop.unavailable");
   }
   if ((m = trimmed.match(/^系统受保护目录不可访问：(.+)$/))) {
     return `Protected system directory is not accessible: ${m[1]}`;

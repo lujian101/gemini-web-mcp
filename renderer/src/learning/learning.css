@@ -721,6 +721,27 @@
     padding-block: 3px;
   }
 }
+@media (max-width: 680px) {
+  .learn-story,
+  .learn-story[data-timeline="true"],
+  .learn-trace {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    padding: 10px;
+  }
+  .learn-story > .learn-art {
+    max-width: 180px;
+  }
+  .learn-tools {
+    flex-wrap: wrap;
+  }
+  .learn-live {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .learn-map {
+    overflow-x: auto;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .learn-node .learn-art {
     transition: none;

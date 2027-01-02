@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-mcp",
-  "version": "0.32.3",
+  "version": "0.36.0",
   "description": "Use Google Gemini Web like a local AI agent harness — access local repos, reuse Agent Skills, and bridge existing MCP servers with real-time desktop approval",
   "keywords": [
     "mcp",

@@ -9,17 +9,25 @@
 
 import { DEFAULT_RESOLVED_LOCALE, translate, type ResolvedLocale, type TranslationKey } from "./i18n.js";
 
-export type ApprovalOperationType = "read" | "write" | "command" | "mcp_bridge";
+export type ApprovalOperationType =
+  | "read"
+  | "write"
+  | "command"
+  | "mcp_bridge"
+  | "desktop_control"
+  | "desktop_observe";
 
 export type ApprovalOptionId =
   | "allow_once"
   | "allow_session"
   | "allow_forever"
   | "allow_write_30m"
+  | "allow_desktop_control_timed"
+  | "allow_desktop_observe_session"
   | "deny";
 
 /**
- * 审批决定结果：前五个是浮窗可点击按钮选项；`timeout` 为倒计时/兜底超时；
+ * 审批决定结果包含浮窗可点击选项；`timeout` 为倒计时/兜底超时；
  * `prompt_error` 表示弹窗进程异常、无有效返回或交回了本次未提供的选项（非人工主动拒绝）。
  */
 export type ApprovalDecision = ApprovalOptionId | "timeout" | "prompt_error";
@@ -85,6 +93,8 @@ export interface ApprovalPromptInput {
   toolName?: string;
   /** 限时写入配置的分钟数；不传时按默认值 30 说明。 */
   writeGrantMinutes?: number;
+  /** 临时桌面操控许可的分钟数。 */
+  desktopControlGrantMinutes?: number;
   /** 若选择会话/长期/限时授权，授权实际锚定的目录根。 */
   grantRootPath?: string;
   /** 写入目标文件的父目录（用于提示限时写入范围是否大于当前父目录）。 */
@@ -148,6 +158,13 @@ export interface ActivityPromptSnapshot {
 
 const DEFAULT_WRITE_GRANT_MINUTES = 30;
 
+export function resolveDesktopControlGrantMinutes(input: { desktopControlGrantMinutes?: number }): number {
+  const value = input.desktopControlGrantMinutes;
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 30
+    ? Math.round(value)
+    : 10;
+}
+
 export function resolveWriteGrantMinutes(input: { writeGrantMinutes?: number }): number {
   const value = input.writeGrantMinutes;
   if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
@@ -177,6 +194,10 @@ export function allowedApprovalOptions(
       return ["allow_once", "deny"];
     case "mcp_bridge":
       return ["allow_once", "allow_session", "deny"];
+    case "desktop_control":
+      return ["allow_once", "allow_desktop_control_timed", "deny"];
+    case "desktop_observe":
+      return ["allow_once", "allow_desktop_observe_session", "deny"];
     default:
       return ["deny"];
   }
@@ -226,6 +247,8 @@ export function describePromptRefusalSummary(
       write: "approval.refusal.timeout.write",
       command: "approval.refusal.timeout.command",
       mcp_bridge: "approval.refusal.timeout.mcp_bridge",
+      desktop_control: "approval.desktop.timeout",
+      desktop_observe: "approval.desktop.timeout",
     };
     return translate(locale, timeoutKey[operationType]);
   }
@@ -235,6 +258,8 @@ export function describePromptRefusalSummary(
       write: "approval.refusal.deny.write",
       command: "approval.refusal.deny.command",
       mcp_bridge: "approval.refusal.deny.mcp_bridge",
+      desktop_control: "approval.desktop.denied",
+      desktop_observe: "approval.desktop.denied",
     };
     return translate(locale, denyKey[operationType]);
   }
@@ -243,6 +268,10 @@ export function describePromptRefusalSummary(
 
 function defaultTargetScope(input: ApprovalPromptInput, locale: ResolvedLocale): string {
   switch (input.operationType) {
+    case "desktop_control":
+      return translate(locale, "approval.desktop.control.scope", { target: input.targetPath });
+    case "desktop_observe":
+      return translate(locale, "approval.desktop.observe.scope", { target: input.targetPath });
     case "command":
       return translate(locale, "approval.scope.command", { target: input.targetPath });
     case "mcp_bridge":
@@ -256,6 +285,10 @@ function defaultTargetScope(input: ApprovalPromptInput, locale: ResolvedLocale):
 
 function defaultAskReason(input: ApprovalPromptInput, locale: ResolvedLocale): string {
   switch (input.operationType) {
+    case "desktop_control":
+      return translate(locale, "approval.desktop.control.reason");
+    case "desktop_observe":
+      return translate(locale, "approval.desktop.observe.reason");
     case "read":
       return translate(locale, "approval.reason.read");
     case "write":
@@ -286,6 +319,8 @@ function denyOption(operationType: ApprovalOperationType, locale: ResolvedLocale
     write: "approval.opt.deny.impact.write",
     command: "approval.opt.deny.impact.command",
     mcp_bridge: "approval.opt.deny.impact.bridge",
+    desktop_control: "approval.desktop.denyImpact",
+    desktop_observe: "approval.desktop.denyImpact",
   };
   return {
     id: "deny",
@@ -321,6 +356,15 @@ function optionViewFor(
   const root = input.grantRootPath || input.targetPath;
   switch (id) {
     case "allow_once":
+      if (input.operationType === "desktop_control" || input.operationType === "desktop_observe") {
+        return {
+          id,
+          label: translate(locale, "approval.desktop.once.label"),
+          impact: translate(locale, "approval.desktop.once.impact", { target }),
+          validity: translate(locale, "approval.desktop.once.validity"),
+          tone: "neutral",
+        };
+      }
       if (input.operationType === "read") {
         return {
           id,
@@ -432,6 +476,24 @@ function optionViewFor(
       };
     }
 
+    case "allow_desktop_control_timed": {
+      const minutes = resolveDesktopControlGrantMinutes(input);
+      return {
+        id,
+        label: translate(locale, "approval.desktop.control.label", { minutes }),
+        impact: translate(locale, "approval.desktop.control.impact"),
+        validity: translate(locale, "approval.desktop.control.validity", { minutes }),
+        tone: "amber",
+      };
+    }
+    case "allow_desktop_observe_session":
+      return {
+        id,
+        label: translate(locale, "approval.desktop.observe.label"),
+        impact: translate(locale, "approval.desktop.observe.impact"),
+        validity: translate(locale, "approval.desktop.observe.validity"),
+        tone: "primary",
+      };
     case "deny":
       return denyOption(input.operationType, locale);
   }

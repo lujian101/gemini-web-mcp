@@ -1,7 +1,7 @@
 ---
 title: Skills & MCP Bridge Guide
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 type: reference
 tags: [skills, mcp-bridge, guide, operations, en]
 tier: 2
@@ -170,9 +170,24 @@ Only global servers can be flattened; project servers are always accessed throug
 | **Ask every time** | Every tool invocation requires desktop approval |
 | **Fully automatic** | All tool calls run without a popup |
 
-- A tool is classified as read-only only when it declares `annotations.readOnlyHint: true` without `destructiveHint: true`, or is explicitly added to that server's **Read-only allowlist**. Tools without annotations are treated as writes.
+- A tool is classified as read-only only when it declares `annotations.readOnlyHint: true` without `destructiveHint: true`, or is explicitly added to that server's **Read-only allowlist**. Tools without annotations are treated as writes. Flattened tools expose this effective read-only verdict in `annotations.readOnlyHint` (including allowlist entries), so clients like Gemini Web can apply read-only auto-approval to them. The gateway tool `call_bridged_tool` itself always declares `readOnlyHint: false` and is therefore treated as a write by Gemini Web (whose "Always allow" does not reliably persist for writes); expose read-only tools flat if you want read-only web auto-approval.
 - The approval popup offers **Deny**, **Allow once**, and **Allow this tool for this session**. Session grants are scoped in memory by OAuth pairing, server, tool, and (when present) project context, and can be inspected and individually revoked on the **Authorization** page.
 - Single-entry gateway tools (where one tool name handles both reads and writes via an `action` parameter) cannot be classified per argument — keep them out of the read-only allowlist.
+
+The managed desktop-control service always uses per-call approval and serialized execution. Generic bridge settings such as **Fully automatic** or the read-only allowlist do not override the desktop-control permission layers.
+
+### Desktop Control Preset
+
+The preset targets Windows desktops and browsers and requires local `uvx` and `windows-mcp`. Open the Desktop Control preset from **MCP Bridge**, run the environment check, then create or inspect the service. Its default command is `uvx windows-mcp serve`. Review the command, scope, and discovered tools before saving and enabling the service.
+
+- **Keep system tools disabled.** The preset disables `PowerShell`, `FileSystem`, `Registry`, and `Process`. These tools are hidden from Gemini and direct calls are rejected. Verify permissions before trusting a renamed or newly exposed upstream tool. Unknown desktop tools are classified as active control and require approval.
+- **Set observation permission.** `Snapshot`, `Screenshot`, `DisplayInventory`, `Wait`, `WaitFor`, and `Scrape` are read-only observation tools. Each call prompts by default. In **MCP Bridge**, select the desktop service and OAuth pairing to enable observation for that session scope. An active timed desktop control grant also permits observation for the same service and pairing.
+- **Approve active control.** Actions such as clicking, typing, using shortcuts, or switching windows offer **Allow once** or a timed desktop control grant. The default grant lasts 10 minutes and can be configured from 1 to 30 minutes. It is scoped to one service and pairing, with at most one active grant on the machine. It exists only in process memory and expires on restart, revocation, timeout, bridge changes or disablement, or pairing invalidation. The Authorization page shows the remaining time and can revoke it.
+- **Use the emergency stop.** An active grant displays a non-focus-stealing status capsule. Use its **Stop now** button or the global shortcut shown there. The preferred shortcut is `Ctrl+Alt+Shift+F12`, with `Ctrl+Alt+Shift+F11` as a fallback. Stopping revokes the grant and cancels in-flight calls. Completed upstream actions cannot be undone.
+- **Understand the window guard.** All desktop forwarding is frozen while an approval popup is visible. Guard checks depend on how a tool uses window focus: keyboard/mouse injection tools (`Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `MultiSelect`, `MultiEdit`, `App` `resize` without a window `name`, and unknown tools) are blocked before approval or before forwarding when target fields point to a Hub window, a detected OAuth pairing page, or a Gemini Web conversation, when coordinates fall inside a visible Hub window, or when the foreground window is a Gemini Web conversation or a Hub window — manual approval cannot override these checks. Keyboard/mouse injection also fails closed when foreground inspection data is unavailable. Explicit-target `App` modes (`launch`, `launch_executable`, `switch`, and `resize` with a window `name`) plus `Notification` and `Clipboard` are not blocked merely because Gemini is in the foreground (so the model can use `App` `switch` to focus a non-protected target window first). Explicit-target `App` calls still reject protected target names/coordinates in arguments; `Notification` and `Clipboard` only handle toast text and clipboard content without targeting windows, so free-text fields (such as a notification `title`) are not matched as window names. All three still require an active timed grant or single-call approval. Guard denials return `status: "blocked"`, `retryable: false`, and a specific reason so the model does not blindly retry. Title detection can vary across browser and system environments, so this is not a desktop sandbox or a complete application allowlist.
+- **Understand image handling.** PNG/JPEG image blocks are compressed. Each response accepts up to 20 MiB of encoded image data strings and emits up to 1 MiB of compressed images, with a 64-million-pixel decode ceiling and maximum edge targets of 1600, 1200, then 800 pixels. Images that fail decoding or cannot fit the budget are omitted with a text notice. Gemini Web's actual handling of MCP image blocks has not been tested.
+
+The preset governs tool discovery, approval, window checks, and forwarding. The upstream server can still operate the local desktop through approved active-control tools, and the timed grant is not restricted to one application. Gemini image compatibility and real keyboard or mouse operation remain unverified.
 
 ### Concurrency, Timeouts & Secret Masking
 
@@ -204,3 +219,4 @@ Only global servers can be flattened; project servers are always accessed throug
 - [Architecture & Module Design](architecture.en.md)
 - [Network & Setup Guide](setup-guide.en.md)
 - [Security Policy](../SECURITY.md)
+- [Managed MCP bridge, disabled tools, and timed desktop control](adr/0008-managed-bridge-desktop-control-boundary.md)

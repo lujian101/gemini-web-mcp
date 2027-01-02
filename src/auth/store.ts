@@ -400,6 +400,17 @@ export class AuthStore {
     return this.pruneExpiredAndPersist(now);
   }
 
+  /** Pairings with a live access or refresh token. Legacy unattributed tokens are excluded. */
+  activePairingIds(now = Date.now()): Set<string> {
+    const ids = new Set<string>();
+    for (const records of [this.state.accessTokens, this.state.refreshTokens]) {
+      for (const record of Object.values(records)) {
+        if (record.expiresAt > now && record.pairingId) ids.add(record.pairingId);
+      }
+    }
+    return ids;
+  }
+
   getConnectionsSnapshot(): AuthConnectionsSnapshot {
     const now = Date.now();
     this.pruneExpiredAndPersist(now);

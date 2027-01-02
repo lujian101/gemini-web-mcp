@@ -28,6 +28,11 @@ import type { ActivityEntry, TailscaleDiagnostics } from "../renderer/src/types.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { McpBridgeView } from "../renderer/src/views/McpBridgeView.js";
+import { AuthorizationCenterView } from "../renderer/src/views/AuthorizationCenterView.js";
+import { I18nProvider } from "../renderer/src/i18n.js";
 
 const NO_CJK = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/;
 
@@ -36,6 +41,63 @@ function expectEnglish(text: string): void {
 }
 
 describe("核心页面动态文案英文输出不残留中文", () => {
+  it("在授权中心双语展示临时操控许可、配对短标识和撤销操作", () => {
+    const snapshot = {
+      authConnections: { connections: [], unattributedTokens: [], tokenCount: 0, refreshTokenCount: 0 },
+      mcpBridges: { servers: [{ id: "desk", name: "Studio" }] },
+      desktopPermissions: {
+        inspectionConfigured: true,
+        pairings: [{ id: "abcdefgh-full-pairing", tag: "abcdefgh" }],
+        observations: [],
+        grant: { id: "grant", serverId: "desk", pairingTag: "abcdefgh", expiresAt: Date.now() + 60_000 },
+      },
+    } as unknown as React.ComponentProps<typeof AuthorizationCenterView>["snapshot"];
+    const render = (locale: "zh-CN" | "en-US") => renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        locale,
+        children: React.createElement(AuthorizationCenterView, {
+          snapshot, onOpenExternal() {}, onOpenProjects() {},
+          onRevokeToken: async () => true, onRevokeConnection: async () => true,
+          onRevokeAllTokens: async () => {}, onRevokeDirectoryGrant: async () => {},
+          onRevokeDirectoryGrantWrite: async () => {}, onRevokeTimedWriteGrant: async () => {},
+          onRevokeProjectSessionReadGrant: async () => {}, onRevokeBridgeSessionGrant: async () => {},
+          onClearSessionDirectoryGrants: async () => {}, onClearApprovals: async () => {},
+          onClearBridgeSessionGrants: async () => {},
+        }),
+      })
+    );
+    const zh = render("zh-CN");
+    const en = render("en-US");
+    expect(zh).toContain("临时操控许可");
+    expect(en).toContain("Timed desktop control grant");
+    expect(en).toContain("Revoke control grant");
+    expect(en).toContain("abcdefgh");
+    expect(en).toContain("Studio");
+    expect(en).not.toContain("abcdefgh-full-pairing");
+    expectEnglish(en);
+  });
+
+  it("在桥接页双语显示桌面预设和工具分层", () => {
+    const snapshot = {
+      projects: [],
+      mcpBridges: { servers: [], enabledCount: 0, connectedCount: 0, sessionGrantsCount: 0 },
+    } as unknown as React.ComponentProps<typeof McpBridgeView>["snapshot"];
+    const render = (locale: "zh-CN" | "en-US") => renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        locale,
+        children: React.createElement(McpBridgeView, { snapshot, onNotify() {}, onCopy() {} }),
+      })
+    );
+    const zh = render("zh-CN");
+    expect(zh).toContain("配置桌面操控预设");
+    expect(zh).toContain("只读观察");
+    const en = render("en-US");
+    expect(en).toContain("Configure desktop control preset");
+    expect(en).toContain("Read-only observation");
+    expect(en).toContain("uvx windows-mcp serve");
+    expect(en).toContain("PowerShell, FileSystem, Registry, Process");
+    expectEnglish(en);
+  });
   it("Tailscale 诊断按问题代码渲染英文，中文按代码对应原文案", () => {
     const codes: TailscaleDiagnostics["issueCodes"] = [
       "cli_missing",
@@ -388,6 +450,8 @@ describe("核心页面动态文案英文输出不残留中文", () => {
       "桥接上游工具返回错误",
       "桥接服务不存在：github",
       "桥接服务「GitHub」未启用，拒绝调用",
+      "桥接服务「Fixture」已禁用工具「read_status」",
+      "桌面操控审批与窗口防护尚未接入，已拦截调用",
       "命中敏感红线",
       "工作目录命中敏感红线",
       "禁止直接访问或授权磁盘根目录，请指定具体的项目或子目录。",

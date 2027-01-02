@@ -1,7 +1,7 @@
 ---
 title: 架构与模块设计
 created: 2026-12-16
-updated: 2026-12-26
+updated: 2026-12-29
 type: reference
 tags: [architecture, mcp, oauth, electron, skills, mcp-bridge]
 tier: 2
@@ -176,6 +176,16 @@ Gemini Web 客户端以无状态短请求为主，`createMcpHttpHandler` 在每�
 - **并发与保守审批**：`stdio` 默认按服务串行排队（超限快速返回忙碌错误，避免撞上 Gemini Web 约 20 秒调用上限），HTTP/SSE 默认并行；默认「读自动写弹窗」仅对显式标注 `readOnlyHint: true` 且非破坏性或列入只读白名单的工具免弹窗，其余调用弹出脱敏参数预览窗，会话级授权仅驻留内存并在停用或清空审批时撤销。
 - **作用域与只读发现**：每条配置带 `scope`（全局，或带项目根目录的项目级）。全局服务支持平铺，项目服务仅通过网关访问。`load_project_context` 在已登记项目具备持续读取权限时签发随机 `projectContext`，保存在内存中，绑定配对和项目 ID，30 分钟后失效，最多保留 2048 个，超限淘汰最早签发的凭据。每个请求独立解析凭据，项目根目录必须精确匹配，父子项目互不继承桥接服务。过期或跨配对凭据直接拒绝。审批与排队后、上游调用前复核访问权限。只读发现覆盖 8 个全局位置（Gemini、Antigravity、Claude Code、Claude Desktop、Codex、ZCode、Cursor、OpenCode）与项目根下的 8 个文件，其中 `.gemini-web-mcp/mcp.json` 是本工具的专属配置文件。导入副本由本工具独立维护，永不回写来源文件；粘贴导入兼容单条对象、键值片段、JSONC 与 Codex TOML。连接判重使用内存摘要，本地命令纳入生效工作目录、参数和环境变量，网络连接纳入传输类型、地址与请求头。
 - **生效工作目录**：项目级 `stdio` 服务未显式填写 `cwd` 时，以所属项目根目录为生效工作目录（`resolveEffectiveBridgeCwd`），显式 `cwd` 优先。
+
+#### 受管桌面操控预设
+
+桌面操控通过 `Windows-MCP` 受管预设接入既有桥接层，启动命令为 `uvx windows-mcp serve`。公网 `/mcp` 的 13 个非桥接工具保持不变。预设默认屏蔽 `PowerShell`、`FileSystem`、`Registry` 与 `Process`，被屏蔽工具从桥接列表和平铺工具中移除，并在调用入口再次拒绝。`Snapshot`、`Screenshot`、`DisplayInventory`、`Wait`、`WaitFor` 与 `Scrape` 归为只读观察，其余工具（含新出现的未知工具）归为主动操控。桌面操控服务固定使用逐次审批和单并发串行。
+
+只读观察默认逐次请求审批，也可按桥接服务和 OAuth 配对开启本次会话观察。主动操控只支持单次批准或限时临时操控许可。许可默认 10 分钟，可设为 1–30 分钟，绑定服务和配对，全机最多一枚，状态只保存在进程内存。许可到期、撤销、服务配置变更、停用或配对失效时会失效，并可在授权中心撤回。许可同时覆盖同范围的只读观察。
+
+审批窗可见期间，桌面操控调用在排队和转发前均被冻结。主动操控门禁按工具的窗口焦点依赖方式区分：键鼠注入类工具（含未指定窗口名的 `App` `resize` 与未识别工具）检查参数目标（本中枢窗口、`gemini.google.com`、OAuth 授权路径或 Gemini 标题）、可见中枢窗口坐标以及前台进程与标题，前台为 Gemini Web 对话页或本中枢窗口时拦截，窗口探测不可用时失败关闭，人工批准不能覆盖；`App` 显式目标模式（`launch`、`launch_executable`、`switch`、指定窗口名的 `resize`）跳过前台限制但仍检查参数目标与坐标；`Notification` 与 `Clipboard` 不定位窗口，跳过前台与参数窗口目标匹配。非工具禁用类门禁拦截返回 `status: "blocked"`、`retryable: false` 与具体拦截指引（工具被禁用保持 `disabled`）。许可生效后显示不抢焦点的状态胶囊，并注册全局停止组合键 `Ctrl+Alt+Shift+F12`，不可用时尝试 `Ctrl+Alt+Shift+F11`。停止会撤销许可并中断仍在途的调用，已由上游完成的外部操作无法回滚。
+
+桌面图片块仅接受 PNG/JPEG 解码，单次响应图片数据字符串输入总量上限为 20 MiB，压缩输出总量上限为 1 MiB，图像像素数上限为 6400 万，最长边依次尝试 1600、1200、800 像素。无法解码或无法压缩到预算内的图片会省略并返回提示文本。压缩不能保证 Gemini Web 当前版本能读取图片块。受管预设依赖 Windows 与本机 `uvx`，窗口识别也受系统标题和进程信息限制。Gemini 图片块消费和真实键鼠操控尚未实测。
 
 ### 5. 本地技能库的渐进式加载
 

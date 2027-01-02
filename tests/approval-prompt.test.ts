@@ -21,6 +21,11 @@ import {
   APPROVAL_CHANNEL_POINTS,
 } from "../src/core/approval-explanation.js";
 import { buildFallbackPromptText, type ApprovalPromptRequest } from "../src/approval/popup.js";
+import {
+  APPROVAL_PREVIEW_SCENARIOS,
+  buildApprovalPreviewRequest,
+  normalizeApprovalPreviewScenario,
+} from "../src/core/approval-preview.js";
 
 function readRequest(overrides: Partial<ApprovalPromptRequest> = {}): ApprovalPromptRequest {
   return {
@@ -43,6 +48,41 @@ function optionById(view: ReturnType<typeof buildApprovalPromptView>, id: string
 }
 
 describe("审批浮窗与活动记录共用的选项与说明规则", () => {
+  it("桌面操控与观察只接受各自的专用审批选项", () => {
+    const flags = { allowForever: true, allowWrite30m: true };
+    for (const [operation, scopedDecision, otherDecision] of [
+      ["desktop_control", "allow_desktop_control_timed", "allow_desktop_observe_session"],
+      ["desktop_observe", "allow_desktop_observe_session", "allow_desktop_control_timed"],
+    ] as const) {
+      expect(allowedApprovalOptions(operation, flags)).toEqual(["allow_once", scopedDecision, "deny"]);
+      expect(isApprovalAllowedForOperation(scopedDecision, operation, flags)).toBe(true);
+      for (const denied of [otherDecision, "allow_session", "allow_forever", "allow_write_30m"]) {
+        expect(normalizeApprovalDecision(denied, operation, flags)).toBe("prompt_error");
+      }
+      expect(normalizeApprovalDecision(scopedDecision, "mcp_bridge", flags)).toBe("prompt_error");
+    }
+  });
+
+  it.each([
+    ["zh-CN", "临时允许操控（12 分钟）", "当前配对", "12 分钟", "允许本次会话观察", "断开"],
+    ["en-US", "Temporarily allow control (12 min)", "current pairing", "12 minutes", "Allow observation for this session", "disconnects"],
+  ] as const)("用 %s 说明桌面许可的范围和有效期", (locale, controlLabel, scope, duration, observeLabel, sessionEnd) => {
+    const control = buildApprovalPromptView(
+      { ...readRequest({ operationType: "desktop_control" }), desktopControlGrantMinutes: 12 },
+      locale
+    );
+    const timed = optionById(control, "allow_desktop_control_timed");
+    expect(timed.label).toBe(controlLabel);
+    expect(timed.impact).toContain(scope);
+    expect(timed.validity).toContain(duration);
+
+    const observe = buildApprovalPromptView(readRequest({ operationType: "desktop_observe" }), locale);
+    const session = optionById(observe, "allow_desktop_observe_session");
+    expect(session.label).toBe(observeLabel);
+    expect(session.impact).toContain(scope);
+    expect(session.validity).toContain(sessionEnd);
+  });
+
   it("选项集合按操作类型收敛，与实际策略一致", () => {
     expect(allowedApprovalOptions("read", { allowForever: true })).toEqual([
       "allow_once",
@@ -718,5 +758,91 @@ describe("审批浮窗英文输出：无中文残留且判定语义与中文一�
     const zhText = buildFallbackPromptText(request, view);
     expect(zhText).toContain("发起方：");
     expect(zhText).toContain("目标范围：");
+  });
+});
+
+describe("多场景审批弹窗演练预览构造", () => {
+  it("支持 4 种审批环节且未知场景回退为 read", () => {
+    expect(APPROVAL_PREVIEW_SCENARIOS).toEqual(["read", "write", "command", "mcp_bridge"]);
+    expect(normalizeApprovalPreviewScenario("write")).toBe("write");
+    expect(normalizeApprovalPreviewScenario("command")).toBe("command");
+    expect(normalizeApprovalPreviewScenario("mcp_bridge")).toBe("mcp_bridge");
+    expect(normalizeApprovalPreviewScenario("invalid")).toBe("read");
+    expect(normalizeApprovalPreviewScenario(undefined)).toBe("read");
+  });
+
+  it("4 种预览场景均标记无副作用且具备对应选项与预览区块", () => {
+    const readReq = buildApprovalPreviewRequest("read", {
+      timeoutSeconds: 18,
+      writeGrantMinutes: 45,
+      sampleRootPath: "D:\\Demo\\sample-app",
+    });
+    expect(readReq.isTestPreview).toBe(true);
+    expect(readReq.operationType).toBe("read");
+    expect(readReq.allowForever).toBe(true);
+    expect(readReq.targetPath).toBe("D:\\Demo\\sample-app");
+    expect(buildApprovalPromptView(readReq).options.map((o) => o.id)).toEqual([
+      "allow_once",
+      "allow_forever",
+      "allow_session",
+      "deny",
+    ]);
+
+    const writeReq = buildApprovalPreviewRequest("write", {
+      timeoutSeconds: 18,
+      writeGrantMinutes: 45,
+      sampleRootPath: "D:\\Demo\\sample-app",
+    });
+    expect(writeReq.isTestPreview).toBe(true);
+    expect(writeReq.operationType).toBe("write");
+    expect(writeReq.allowWrite30m).toBe(true);
+    expect(writeReq.writeGrantMinutes).toBe(45);
+    expect(writeReq.diffPreview).toContain("@@");
+    expect(writeReq.targetPath).toBe("D:\\Demo\\sample-app\\src\\config.ts");
+    const writeView = buildApprovalPromptView(writeReq);
+    expect(writeView.options.map((o) => o.id)).toEqual(["allow_once", "allow_write_30m", "deny"]);
+    expect(optionById(writeView, "allow_write_30m").label).toContain("45");
+
+    const commandReq = buildApprovalPreviewRequest("command", {
+      sampleRootPath: "D:\\Demo\\sample-app",
+    });
+    expect(commandReq.isTestPreview).toBe(true);
+    expect(commandReq.operationType).toBe("command");
+    expect(commandReq.commandPreview).toBeTruthy();
+    expect(buildApprovalPromptView(commandReq).options.map((o) => o.id)).toEqual([
+      "allow_once",
+      "deny",
+    ]);
+
+    const bridgeReq = buildApprovalPreviewRequest("mcp_bridge");
+    expect(bridgeReq.isTestPreview).toBe(true);
+    expect(bridgeReq.operationType).toBe("mcp_bridge");
+    expect(bridgeReq.argsPreview).toContain("example-org");
+    expect(buildApprovalPromptView(bridgeReq).options.map((o) => o.id)).toEqual([
+      "allow_once",
+      "allow_session",
+      "deny",
+    ]);
+  });
+
+  it("英文预览场景无中文残留", () => {
+    const assertNoChinese = (text: string) => expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+    for (const scenario of APPROVAL_PREVIEW_SCENARIOS) {
+      const req = buildApprovalPreviewRequest(scenario, {
+        locale: "en-US",
+        timeoutSeconds: 20,
+        writeGrantMinutes: 30,
+      });
+      assertNoChinese(req.title);
+      assertNoChinese(req.actionLabel);
+      assertNoChinese(req.detail);
+      if (req.targetScope) assertNoChinese(req.targetScope);
+      if (req.askReason) assertNoChinese(req.askReason);
+      if (req.originDetail) assertNoChinese(req.originDetail);
+      const view = buildApprovalPromptView(req, "en-US");
+      assertNoChinese(view.originText);
+      assertNoChinese(view.targetScopeText);
+      assertNoChinese(view.reasonText);
+    }
   });
 });

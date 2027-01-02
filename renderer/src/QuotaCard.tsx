@@ -28,6 +28,8 @@ interface Props {
   onReadClipboard: () => Promise<string>;
   onRefresh: () => Promise<void>;
   onLogout: () => Promise<void>;
+  compact?: boolean;
+  onExpandSidebar?: () => void;
 }
 
 interface FormError {
@@ -109,6 +111,8 @@ export const QuotaCard: React.FC<Props> = ({
   onReadClipboard,
   onRefresh,
   onLogout,
+  compact = false,
+  onExpandSidebar,
 }) => {
   const { t, locale } = useI18n();
   const [busy, setBusy] = useState<"save" | "refresh" | "logout" | null>(null);
@@ -135,6 +139,61 @@ export const QuotaCard: React.FC<Props> = ({
   const hasWindows = windows.length > 0;
   const isLoggedOut = status === "logged_out";
   const isInitialLoading = status === "loading" && !hasWindows;
+
+  if (compact) {
+    const primaryWin = windows.find((w) => w.kind === "five_hour") ?? windows[0];
+    const primaryPct = primaryWin?.remainingPercent ?? 0;
+    const tone = meterTone(primaryPct);
+    const summaryParts = hasWindows
+      ? (["five_hour", "weekly"] as const)
+          .map((kind) => {
+            const win = windows.find((w) => w.kind === kind);
+            return win ? `${t(WINDOW_LABEL_KEY[kind])} ${win.remainingPercent}%` : null;
+          })
+          .filter((item): item is string => Boolean(item))
+      : [];
+    const miniSummary = isInitialLoading
+      ? t("quota.miniLoading")
+      : isLoggedOut
+        ? t("quota.miniLoggedOut")
+        : hasWindows
+          ? summaryParts.join(" · ")
+          : t("quota.miniError");
+    const miniTitle = t("quota.miniTitle", { summary: miniSummary });
+    const miniToneClass =
+      hasWindows && !isLoggedOut
+        ? `quota-pct-${tone}`
+        : status === "error" || status === "stale"
+          ? "quota-hint-warn"
+          : "";
+
+    return (
+      <button
+        type="button"
+        className={`quota-mini-btn${isLoggedOut ? " is-dim" : ""}`}
+        title={miniTitle}
+        aria-label={miniTitle}
+        onClick={() => onExpandSidebar?.()}
+      >
+        {isInitialLoading ? (
+          <Loader2 size={15} className="spin" />
+        ) : (
+          <Gauge size={15} className={miniToneClass} />
+        )}
+        <span className={`quota-mini-pct ${miniToneClass}`}>
+          {hasWindows ? `${primaryPct}%` : "--"}
+        </span>
+        {hasWindows && (
+          <span className="quota-mini-track" aria-hidden>
+            <span
+              className={`quota-mini-fill quota-fill-${tone}`}
+              style={{ width: `${primaryPct}%` }}
+            />
+          </span>
+        )}
+      </button>
+    );
+  }
 
   const handleSave = async () => {
     if (!cookieInput.trim()) {

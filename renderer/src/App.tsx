@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BookOpen,
@@ -11,6 +11,8 @@ import {
   Languages,
   LibraryBig,
   Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plug,
   ShieldCheck,
   Sparkles,
@@ -40,16 +42,86 @@ import {
   formatDraftActionError,
   formatRollbackError,
 } from "../../src/core/prompt-view-text";
+import {
+  loadUiPreferences,
+  saveUiPreferences,
+  type UiDensityLevel,
+} from "./utils/uiPreferences";
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia(query).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia(query);
+    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
+    setMatches(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [query]);
+
+  return matches;
+}
 
 export const App: React.FC = () => {
+  const initialPrefs = useMemo(() => loadUiPreferences(), []);
+  const isNarrowShell = useMediaQuery("(max-width: 819px)");
+  const isNarrowSplit = useMediaQuery("(max-width: 859px)");
+  const userSwitchedTabRef = useRef(false);
+  const appliedInitialSetupCheckRef = useRef(false);
+
   const [guide, setGuide] = useState<{ initialSection: GuideSection; replayId?: string }>({ initialSection: "通信原理" });
+  const [snapshot, setSnapshot] = useState<HubSnapshot | null>(null);
+  const [density, setDensity] = useState<UiDensityLevel>(initialPrefs.density);
+  const [tab, setTab] = useState<AppTabId>(initialPrefs.lastTab ?? "dashboard");
+  const [sidebarPrefCollapsed, setSidebarPrefCollapsed] = useState<boolean>(
+    initialPrefs.sidebarCollapsed
+  );
+  const [sidebarOverlayOpen, setSidebarOverlayOpen] = useState(false);
+
+  const selectTab = (next: AppTabId) => {
+    userSwitchedTabRef.current = true;
+    setTab(next);
+    saveUiPreferences({ lastTab: next });
+    if (isNarrowShell) setSidebarOverlayOpen(false);
+  };
+
   function openGuide(initialSection: GuideSection, replayId?: string) {
     setGuide({ initialSection, replayId });
-    setTab("guide");
+    selectTab("guide");
   }
-  const [snapshot, setSnapshot] = useState<HubSnapshot | null>(null);
-  const [density, setDensity] = useState(1);
-  const [tab, setTab] = useState<AppTabId>("dashboard");
+
+  useEffect(() => {
+    if (!isNarrowShell) setSidebarOverlayOpen(false);
+  }, [isNarrowShell]);
+
+  useEffect(() => {
+    if (!sidebarOverlayOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSidebarOverlayOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOverlayOpen]);
+
+  useEffect(() => {
+    if (!snapshot || appliedInitialSetupCheckRef.current) return;
+    appliedInitialSetupCheckRef.current = true;
+    const paired = snapshot.tokenCount > 0 || snapshot.refreshTokenCount > 0;
+    const setupNeeded = !snapshot.publicBaseUrl || !paired;
+    if (setupNeeded && !userSwitchedTabRef.current) {
+      setTab("dashboard");
+    }
+  }, [snapshot]);
   const [toast, setToast] = useState<string | null>(null);
   const [funnelBusy, setFunnelBusy] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -130,8 +202,8 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleTestPopup = async () => {
-    const res = await window.geminiHub.testApprovalPopup();
+  const handleTestPopup = async (scenario?: "read" | "write" | "command" | "mcp_bridge") => {
+    const res = await window.geminiHub.testApprovalPopup(scenario);
     showToast(t("toast.testPopupResult", { decision: res.decision }));
   };
 
@@ -258,7 +330,7 @@ export const App: React.FC = () => {
   const handleOpenSkillsForProject = (projectId: string) => {
     setActiveProjectId(projectId);
     setSkillsFocusToken((n) => n + 1);
-    setTab("skills");
+    selectTab("skills");
   };
 
   const handleAddSkillRootPath = async (dirPath: string): Promise<boolean> => {
@@ -319,18 +391,78 @@ export const App: React.FC = () => {
     showToast(refresh ? t("toast.toolchainRefreshed") : t("toast.toolchainUpdated"));
   };
 
+  const sidebarCompact = isNarrowShell ? !sidebarOverlayOpen : sidebarPrefCollapsed;
+  const toggleSidebar = () => {
+    if (isNarrowShell) {
+      setSidebarOverlayOpen((open) => !open);
+      return;
+    }
+    setSidebarPrefCollapsed((prev) => {
+      const next = !prev;
+      saveUiPreferences({ sidebarCollapsed: next });
+      return next;
+    });
+  };
+  const expandSidebarFromQuota = () => {
+    if (isNarrowShell) {
+      setSidebarOverlayOpen(true);
+      return;
+    }
+    setSidebarPrefCollapsed(false);
+    saveUiPreferences({ sidebarCollapsed: false });
+  };
+  const cycleDensity = () => {
+    setDensity((prev) => {
+      const next = ((prev + 1) % 3) as UiDensityLevel;
+      saveUiPreferences({ density: next });
+      return next;
+    });
+  };
+
   return (
     <I18nProvider locale={resolvedLocale}>
-    <div className="hub-shell" data-density={density}>
-      <aside className="sidebar">
+    <div
+      className={`hub-shell${sidebarCompact ? " is-sidebar-compact" : ""}${
+        isNarrowShell ? " is-narrow-shell" : ""
+      }`}
+      data-density={density}
+    >
+      {isNarrowShell && sidebarOverlayOpen && (
+        <div
+          className="sidebar-backdrop"
+          aria-hidden
+          onClick={() => setSidebarOverlayOpen(false)}
+        />
+      )}
+      <aside
+        className={`sidebar${sidebarCompact ? " is-compact" : ""}${
+          isNarrowShell && sidebarOverlayOpen ? " is-overlay-open" : ""
+        }`}
+      >
         <div className="brand">
-          <img src="./icon.png" width="38" height="38" alt="" />
-          <div><div className="brand-title">Gemini Web MCP</div>
-          <div className="brand-sub" title={snapshot.device}>{t("brand.subtitle", { device: snapshot.device })}</div></div>
+          <img className="brand-logo" src="./icon.png" width="38" height="38" alt="" />
+          <div className="brand-text">
+            <div className="brand-title">Gemini Web MCP</div>
+            <div className="brand-sub" title={snapshot.device}>
+              {t("brand.subtitle", { device: snapshot.device })}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="sidebar-toggle-btn"
+            title={sidebarCompact ? t("shell.sidebarExpand") : t("shell.sidebarCollapse")}
+            aria-label={sidebarCompact ? t("shell.sidebarExpand") : t("shell.sidebarCollapse")}
+            aria-expanded={!sidebarCompact}
+            onClick={toggleSidebar}
+          >
+            {sidebarCompact ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
         </div>
         <div className="sidebar-top">
           <QuotaCard
             quota={snapshot.quota}
+            compact={sidebarCompact}
+            onExpandSidebar={expandSidebarFromQuota}
             onOpenUsagePage={async () => {
               await handleOpenExternal("https://gemini.google.com/usage");
             }}
@@ -365,56 +497,93 @@ export const App: React.FC = () => {
             }}
           />
         </div>
-        <nav className="nav-list" onClickCapture={e => {
-          if (tab === "projects" && (e.target as Element).closest("button:not(.active)") &&
-              document.querySelector('.projects-split[data-unsaved="true"]') &&
-              !window.confirm(t("shell.unsavedProjectConfirm"))) e.stopPropagation();
-        }}>
+        <nav
+          className="nav-list"
+          aria-label={t("shell.sidebarNavAria")}
+          onClickCapture={e => {
+            if (tab === "projects" && (e.target as Element).closest("button:not(.active)") &&
+                document.querySelector('.projects-split[data-unsaved="true"]') &&
+                !window.confirm(t("shell.unsavedProjectConfirm"))) e.stopPropagation();
+          }}
+        >
           <span className="nav-group">{t("nav.group.workbench")}</span>
           <button
             className={`nav-item ${tab === "dashboard" ? "active" : ""}`}
-            onClick={() => setTab("dashboard")}
+            title={t("nav.dashboard")}
+            aria-label={t("nav.dashboard")}
+            onClick={() => selectTab("dashboard")}
           >
-            <LayoutDashboard size={16} /> {t("nav.dashboard")}
+            <LayoutDashboard size={16} />
+            <span className="nav-label">{t("nav.dashboard")}</span>
           </button>
-          <button className={`nav-item ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
-            <Activity size={16} /> {t("nav.activity")}
+          <button
+            className={`nav-item ${tab === "activity" ? "active" : ""}`}
+            title={t("nav.activity")}
+            aria-label={t("nav.activity")}
+            onClick={() => selectTab("activity")}
+          >
+            <Activity size={16} />
+            <span className="nav-label">{t("nav.activity")}</span>
           </button>
           <span className="nav-group">{t("nav.group.workspace")}</span>
           <button
             className={`nav-item ${tab === "projects" ? "active" : ""}`}
-            onClick={() => setTab("projects")}
+            title={`${t("nav.projects")} (${snapshot.projects.length})`}
+            aria-label={`${t("nav.projects")} (${snapshot.projects.length})`}
+            onClick={() => selectTab("projects")}
           >
-            <FolderKanban size={16} /> {t("nav.projects")}
+            <FolderKanban size={16} />
+            <span className="nav-label">{t("nav.projects")}</span>
             <span className="nav-badge">{snapshot.projects.length}</span>
           </button>
           <button
             className={`nav-item ${tab === "prompts" ? "active" : ""}`}
-            onClick={() => setTab("prompts")}
+            title={
+              pendingDraftCount > 0
+                ? `${t("nav.prompts")} (${snapshot.promptModules.length}) · ${t("nav.draftsTitle", { count: pendingDraftCount })}`
+                : `${t("nav.prompts")} (${snapshot.promptModules.length})`
+            }
+            aria-label={t("nav.prompts")}
+            onClick={() => selectTab("prompts")}
           >
-            <Sparkles size={16} /> {t("nav.prompts")}
+            <Sparkles size={16} />
+            <span className="nav-label">{t("nav.prompts")}</span>
             <span className="nav-badge">{snapshot.promptModules.length}</span>
             {pendingDraftCount > 0 && (
-              <span
-                className="nav-badge nav-badge-accent"
-                title={t("nav.draftsTitle", { count: pendingDraftCount })}
-              >
-                {t("nav.draftsBadge", { count: pendingDraftCount })}
-              </span>
+              <>
+                <span
+                  className="nav-badge nav-badge-accent"
+                  title={t("nav.draftsTitle", { count: pendingDraftCount })}
+                >
+                  {t("nav.draftsBadge", { count: pendingDraftCount })}
+                </span>
+                <span className="nav-dot" aria-hidden />
+              </>
             )}
           </button>
           <button
             className={`nav-item ${tab === "context-preview" ? "active" : ""}`}
-            onClick={() => setTab("context-preview")}
+            title={t("nav.contextPreview")}
+            aria-label={t("nav.contextPreview")}
+            onClick={() => selectTab("context-preview")}
           >
-            <Eye size={16} /> {t("nav.contextPreview")}
+            <Eye size={16} />
+            <span className="nav-label">{t("nav.contextPreview")}</span>
           </button>
           <span className="nav-group">{t("nav.group.extensions")}</span>
           <button
             className={`nav-item ${tab === "skills" ? "active" : ""}`}
-            onClick={() => setTab("skills")}
+            title={t("nav.skillsTitle", {
+              enabled: snapshot.skills.enabledCount,
+              auto: snapshot.skills.autoVisibleCount,
+              manual: snapshot.skills.manualEnabledCount,
+              total: snapshot.skills.totalCount,
+            })}
+            aria-label={`${t("nav.skills")} (${snapshot.skills.enabledCount}/${snapshot.skills.totalCount})`}
+            onClick={() => selectTab("skills")}
           >
-            <LibraryBig size={16} /> {t("nav.skills")}
+            <LibraryBig size={16} />
+            <span className="nav-label">{t("nav.skills")}</span>
             <span
               className={`nav-badge ${snapshot.skills.enabledCount > 0 ? "nav-badge-accent" : ""}`}
               title={t("nav.skillsTitle", {
@@ -429,9 +598,16 @@ export const App: React.FC = () => {
           </button>
           <button
             className={`nav-item ${tab === "mcp-bridge" ? "active" : ""}`}
-            onClick={() => setTab("mcp-bridge")}
+            title={t("nav.mcpBridgeTitle", {
+              connected: snapshot.mcpBridges.connectedCount,
+              enabled: snapshot.mcpBridges.enabledCount,
+              total: snapshot.mcpBridges.servers.length,
+            })}
+            aria-label={`${t("nav.mcpBridge")} (${snapshot.mcpBridges.connectedCount}/${snapshot.mcpBridges.servers.length})`}
+            onClick={() => selectTab("mcp-bridge")}
           >
-            <Plug size={16} /> {t("nav.mcpBridge")}
+            <Plug size={16} />
+            <span className="nav-label">{t("nav.mcpBridge")}</span>
             <span
               className={`nav-badge ${snapshot.mcpBridges.connectedCount > 0 ? "nav-badge-accent" : ""}`}
               title={t("nav.mcpBridgeTitle", {
@@ -446,22 +622,36 @@ export const App: React.FC = () => {
           <span className="nav-group">{t("nav.group.system")}</span>
           <button
             className={`nav-item ${tab === "authorization" ? "active" : ""}`}
-            onClick={() => setTab("authorization")}
+            title={t("nav.authorization")}
+            aria-label={t("nav.authorization")}
+            onClick={() => selectTab("authorization")}
           >
-            <KeyRound size={16} /> {t("nav.authorization")}
+            <KeyRound size={16} />
+            <span className="nav-label">{t("nav.authorization")}</span>
           </button>
           <button
             className={`nav-item ${tab === "security" ? "active" : ""}`}
-            onClick={() => setTab("security")}
+            title={t("nav.security")}
+            aria-label={t("nav.security")}
+            onClick={() => selectTab("security")}
           >
-            <ShieldCheck size={16} /> {t("nav.security")}
+            <ShieldCheck size={16} />
+            <span className="nav-label">{t("nav.security")}</span>
           </button>
           <button
             className={`nav-item ${tab === "guide" ? "active" : ""}`}
+            title={t("nav.guide")}
+            aria-label={t("nav.guide")}
             onClick={() => openGuide("通信原理")}
           >
-            <BookOpen size={16} /> {t("nav.guide")}
-            {needsSetupGuide && <span className="nav-badge nav-badge-accent">{t("nav.recommended")}</span>}
+            <BookOpen size={16} />
+            <span className="nav-label">{t("nav.guide")}</span>
+            {needsSetupGuide && (
+              <>
+                <span className="nav-badge nav-badge-accent">{t("nav.recommended")}</span>
+                <span className="nav-dot" aria-hidden />
+              </>
+            )}
           </button>
         </nav>
         <div className="sidebar-footer">
@@ -490,7 +680,9 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="sidebar-control"
-            onClick={() => setDensity((density + 1) % 3)}
+            title={t("shell.densityButton", { level: densityLevels[density] })}
+            aria-label={t("shell.densityButton", { level: densityLevels[density] })}
+            onClick={cycleDensity}
           >
             <SlidersHorizontal size={14} className="sidebar-control-icon" aria-hidden />
             <span className="sidebar-control-label">
@@ -500,6 +692,8 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="sidebar-control"
+            title={t("shell.minimizeToTray")}
+            aria-label={t("shell.minimizeToTray")}
             onClick={() => void window.geminiHub.minimizeToTray()}
           >
             <Minimize2 size={14} className="sidebar-control-icon" aria-hidden />
@@ -524,7 +718,7 @@ export const App: React.FC = () => {
             snapshot={snapshot}
             onCopy={(text, label) => void handleCopy(text, label)}
             onOpenExternal={(url) => void handleOpenExternal(url)}
-            onGoTab={next => next === "guide" ? openGuide("网络配置") : setTab(next)}
+            onGoTab={next => next === "guide" ? openGuide("网络配置") : selectTab(next)}
             onTogglePause={() => void handleTogglePause()}
             onCreatePairing={() => void handleCreatePairing()}
             onToggleFunnel={() => void handleToggleFunnel()}
@@ -546,7 +740,7 @@ export const App: React.FC = () => {
             onProbePublic={() => window.geminiHub.probePublicHealth()}
             onCreatePairing={handleCreatePairing}
             onTestPopup={handleTestPopup}
-            onGoTab={setTab}
+            onGoTab={selectTab}
             funnelBusy={funnelBusy}
           />
         )}
@@ -554,6 +748,7 @@ export const App: React.FC = () => {
         {tab === "projects" && (
           <ProjectsView
             snapshot={snapshot}
+            isNarrow={isNarrowSplit}
             activeProjectId={activeProjectId}
             onSelectActiveProject={setActiveProjectId}
             onOpenSkillsForProject={handleOpenSkillsForProject}
@@ -704,7 +899,7 @@ export const App: React.FC = () => {
               }
               return res;
             }}
-            onOpenPreview={() => setTab("context-preview")}
+            onOpenPreview={() => selectTab("context-preview")}
             onCopy={(text, label) => void handleCopy(text, label)}
           />
         )}
@@ -719,6 +914,7 @@ export const App: React.FC = () => {
         {tab === "skills" && (
           <SkillsView
             snapshot={snapshot}
+            isNarrow={isNarrowSplit}
             activeProjectId={activeProjectId}
             onSelectActiveProject={setActiveProjectId}
             focusProjectToken={skillsFocusToken}
@@ -888,7 +1084,7 @@ export const App: React.FC = () => {
               }
               showToast(t("toast.bridgeSessionGrantsCleared"));
             }}
-            onOpenProjects={() => setTab("projects")}
+            onOpenProjects={() => selectTab("projects")}
           />
         )}
 
@@ -899,6 +1095,7 @@ export const App: React.FC = () => {
             onProbeRuntimeEnvironment={handleProbeRuntimeEnvironment}
             onProbeToolchain={handleProbeToolchain}
             onOpenStateDir={() => void handleOpenStateDir()}
+            onTestPopup={handleTestPopup}
             onSaveRedlines={async (patterns) => {
               const next = await window.geminiHub.updateCustomRedlines(patterns);
               setSnapshot(next);
@@ -938,7 +1135,7 @@ export const App: React.FC = () => {
               }
               if (res.snapshot) setSnapshot(res.snapshot);
               setActiveProjectId(res.project.id);
-              setTab("projects");
+              selectTab("projects");
               showToast(t("toast.grantPromoted", { name: res.project.name }));
             }}
             onRevokeDirectoryGrant={async (id) => {

@@ -64,7 +64,7 @@ interface Props {
   onToggleFunnel: () => Promise<void>;
   onProbePublic: () => Promise<PublicProbeResult>;
   onCreatePairing: () => Promise<void>;
-  onTestPopup: () => Promise<void>;
+  onTestPopup: (scenario?: "read" | "write" | "command" | "mcp_bridge") => Promise<void>;
   onGoTab: (tab: AppTabId) => void;
   funnelBusy: boolean;
 }

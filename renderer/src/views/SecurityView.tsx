@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpCircle,
+  BellRing,
   ChevronRight,
   FolderOpen,
   FolderPlus,
@@ -28,7 +29,50 @@ import type {
 import { ManagementAccessCard } from "../ManagementAccessCard";
 import { useI18n } from "../i18n";
 import { formatRemainingWrite } from "../utils/remainingWrite";
+type ApprovalOperationType = NonNullable<Parameters<typeof window.geminiHub.testApprovalPopup>[0]>;
 import type { ResolvedLocale, TranslationKey } from "../../../src/core/i18n";
+
+const POPUP_PREVIEW_CARDS: ReadonlyArray<{
+  scenario: ApprovalOperationType;
+  badgeClass: string;
+  badgeKey: TranslationKey;
+  titleKey: TranslationKey;
+  whenKey: TranslationKey;
+  optionsKey: TranslationKey;
+}> = [
+  {
+    scenario: "read",
+    badgeClass: "pill-blue",
+    badgeKey: "approval.badge.read",
+    titleKey: "security.popupPreview.card.read.title",
+    whenKey: "security.popupPreview.card.read.when",
+    optionsKey: "security.popupPreview.card.read.options",
+  },
+  {
+    scenario: "write",
+    badgeClass: "pill-amber",
+    badgeKey: "approval.badge.write",
+    titleKey: "security.popupPreview.card.write.title",
+    whenKey: "security.popupPreview.card.write.when",
+    optionsKey: "security.popupPreview.card.write.options",
+  },
+  {
+    scenario: "command",
+    badgeClass: "pill-rose",
+    badgeKey: "approval.badge.command",
+    titleKey: "security.popupPreview.card.command.title",
+    whenKey: "security.popupPreview.card.command.when",
+    optionsKey: "security.popupPreview.card.command.options",
+  },
+  {
+    scenario: "mcp_bridge",
+    badgeClass: "pill-amber",
+    badgeKey: "approval.badge.mcp_bridge",
+    titleKey: "security.popupPreview.card.mcp_bridge.title",
+    whenKey: "security.popupPreview.card.mcp_bridge.when",
+    optionsKey: "security.popupPreview.card.mcp_bridge.options",
+  },
+];
 
 const RUNTIME_ENVIRONMENT_FIELD_OPTIONS: Array<{
   id: RuntimeEnvironmentFieldId;
@@ -158,6 +202,7 @@ interface Props {
   onProbeRuntimeEnvironment: (refresh?: boolean) => Promise<void>;
   onProbeToolchain: (refresh?: boolean) => Promise<void>;
   onOpenStateDir: () => void;
+  onTestPopup: (scenario?: ApprovalOperationType) => Promise<void>;
   onSaveRedlines: (patterns: string[]) => Promise<void>;
   onClearApprovals: () => Promise<void>;
   onAddDirectoryGrant: () => Promise<void>;
@@ -188,6 +233,7 @@ export const SecurityView: React.FC<Props> = ({
   onProbeRuntimeEnvironment,
   onProbeToolchain,
   onOpenStateDir,
+  onTestPopup,
   onSaveRedlines,
   onClearApprovals,
   onAddDirectoryGrant,
@@ -200,6 +246,8 @@ export const SecurityView: React.FC<Props> = ({
   const { t, locale } = useI18n();
   const [redlinesText, setRedlinesText] = useState(snapshot.customRedlines.join("\n"));
   const [confirmClear, setConfirmClear] = useState(false);
+  const [popupPreviewExpanded, setPopupPreviewExpanded] = useState(true);
+  const [previewBusyScenario, setPreviewBusyScenario] = useState<ApprovalOperationType | null>(null);
   const [envExpanded, setEnvExpanded] = useState(false);
   const [toolchainExpanded, setToolchainExpanded] = useState(false);
   const [prefsExpanded, setPrefsExpanded] = useState(false);
@@ -301,6 +349,15 @@ export const SecurityView: React.FC<Props> = ({
     await onUpdateConfig({ toolchainSuggestions: next });
   };
 
+  const handlePreviewScenario = async (scenario: ApprovalOperationType) => {
+    setPreviewBusyScenario(scenario);
+    try {
+      await onTestPopup(scenario);
+    } finally {
+      setPreviewBusyScenario((prev) => (prev === scenario ? null : prev));
+    }
+  };
+
   return (
     <>
       <div className="page-header">
@@ -308,6 +365,69 @@ export const SecurityView: React.FC<Props> = ({
           <h1 className="page-title">{t("nav.security")}</h1>
           <p className="page-desc">{t("security.desc")}</p>
         </div>
+      </div>
+
+      <div className={`card collapse-card ${popupPreviewExpanded ? "is-expanded" : ""}`}>
+        <div
+          className="collapse-card-bar"
+          role="button"
+          tabIndex={0}
+          aria-expanded={popupPreviewExpanded}
+          onClick={() => setPopupPreviewExpanded((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setPopupPreviewExpanded((v) => !v);
+            }
+          }}
+        >
+          <ChevronRight size={14} className="collapse-card-chevron" />
+          <h2 className="collapse-card-title">
+            <BellRing size={16} /> {t("security.popupPreview.title")}
+          </h2>
+          <span className="collapse-card-meta">{t("security.popupPreview.meta")}</span>
+          <div className="collapse-card-right">
+            <span className="pill pill-blue">{t("security.popupPreview.badge")}</span>
+          </div>
+        </div>
+
+        {popupPreviewExpanded && (
+          <div className="collapse-card-body">
+            <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12.5, lineHeight: 1.6 }}>
+              {t("security.popupPreview.intro", { seconds: snapshot.config.approvalTimeoutSeconds })}
+            </p>
+            <div className="popup-preview-grid">
+              {POPUP_PREVIEW_CARDS.map((card) => {
+                const busy = previewBusyScenario === card.scenario;
+                return (
+                  <div key={card.scenario} className="popup-preview-card">
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div className="popup-preview-card-head">
+                        <span className="popup-preview-card-title">{t(card.titleKey)}</span>
+                        <span className={`pill ${card.badgeClass}`}>{t(card.badgeKey)}</span>
+                      </div>
+                      <p className="popup-preview-card-desc">{t(card.whenKey)}</p>
+                      <div className="popup-preview-card-opts">
+                        {t(card.optionsKey, { minutes: snapshot.config.writeGrantMinutes })}
+                      </div>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={previewBusyScenario !== null}
+                        onClick={() => void handlePreviewScenario(card.scenario)}
+                      >
+                        <BellRing size={13} />{" "}
+                        {busy ? t("security.popupPreview.opening") : t("security.popupPreview.openBtn")}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className={`card collapse-card ${envExpanded ? "is-expanded" : ""}`}>

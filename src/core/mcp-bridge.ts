@@ -13,6 +13,15 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { DEFAULT_PORT, SERVICE_NAME, writeFileAtomic } from "../config.js";
+import { translate } from "./i18n.js";
+import {
+  classifyDesktopControlTool, DESKTOP_CONTROL_PRESET, type DesktopControlConfig,
+} from "./desktop-control-preset.js";
+import {
+  DesktopControl, DesktopControlBlock,
+  type DesktopApproval, type DesktopCallOutcome, type DesktopOperation, type DesktopWindowInspector,
+} from "./desktop-control.js";
+import { guardDesktopWindow } from "./desktop-window-guard.js";
 
 export const MASKED_SECRET_VALUE = "••••••••";
 export const SECRET_KEY_PATTERN = /token|secret|key|pass|auth|cookie|credential/i;
@@ -48,6 +57,8 @@ export interface McpBridgeServerConfig {
   exposeFlat: boolean;
   approvalPolicy: McpBridgeApprovalPolicy;
   readOnlyTools: string[];
+  disabledTools: string[];
+  desktopControl?: DesktopControlConfig;
   concurrencyMode: McpBridgeConcurrencyMode;
   timeoutMs: number;
   scope?: McpBridgeScope;
@@ -58,12 +69,13 @@ export interface McpBridgeServerConfig {
 
 export type McpBridgeServerInput = Omit<
   McpBridgeServerConfig,
-  "createdAt" | "updatedAt" | "enabled" | "exposeFlat" | "approvalPolicy" | "readOnlyTools" | "concurrencyMode" | "timeoutMs"
+  "createdAt" | "updatedAt" | "enabled" | "exposeFlat" | "approvalPolicy" | "readOnlyTools" | "disabledTools" | "concurrencyMode" | "timeoutMs"
 > & {
   enabled?: boolean;
   exposeFlat?: boolean;
   approvalPolicy?: McpBridgeApprovalPolicy;
   readOnlyTools?: string[];
+  disabledTools?: string[];
   concurrencyMode?: McpBridgeConcurrencyMode;
   timeoutMs?: number;
 };
@@ -153,6 +165,8 @@ export function parseBridgeGrantOwnerKey(ownerKey: string): {
 }
 
 export interface McpBridgeManagerOptions {
+  desktopWindowInspector?: DesktopWindowInspector;
+  desktopControlNow?: () => number;
   stateDir: string;
   discoveryHomeDir?: string;
   discoveryAppDataDir?: string;
@@ -213,6 +227,8 @@ export class McpBridgeError extends Error {
 
 export class McpBridgeNotFoundError extends McpBridgeError {}
 export class McpBridgeDisabledError extends McpBridgeError {}
+export class McpBridgeToolDisabledError extends McpBridgeDisabledError {}
+export class McpBridgeDesktopControlUnavailableError extends McpBridgeDisabledError {}
 export class McpBridgeBusyError extends McpBridgeError {}
 export class McpBridgeTimeoutError extends McpBridgeError {}
 
@@ -408,6 +424,23 @@ export function normalizeMcpBridgeServerConfig(
   const env = stringRecord(input.env ?? input.environment);
   const headers = stringRecord(input.headers);
   const readOnlyTools = normalizeStringList(input.readOnlyTools);
+  const managed = input.desktopControl !== undefined;
+  const minutes = isRecord(input.desktopControl) ? input.desktopControl.defaultMinutes : undefined;
+  const desktopControl = managed ? {
+    defaultMinutes: typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 30
+      ? minutes : DESKTOP_CONTROL_PRESET.defaultMinutes,
+  } : undefined;
+  const disabledTools = normalizeStringList(input.disabledTools);
+  if (desktopControl) {
+    // Keep the preset spelling for the mandatory entries and coalesce case variants.
+    const mandatory = new Map<string, string>(DESKTOP_CONTROL_PRESET.disabledTools.map(name => [name.toLowerCase(), name]));
+    const unique = new Map<string, string>();
+    for (const tool of [...disabledTools, ...DESKTOP_CONTROL_PRESET.disabledTools]) {
+      const key = tool.toLowerCase();
+      unique.set(key, mandatory.get(key) ?? unique.get(key) ?? tool);
+    }
+    disabledTools.splice(0, disabledTools.length, ...unique.values());
+  }
   const scope = normalizeMcpBridgeScope(input.scope);
   if (input.scope !== undefined && !scope) {
     throw new McpBridgeError("服务归属无效，请明确选择全局或项目目录");
@@ -430,9 +463,11 @@ export function normalizeMcpBridgeServerConfig(
     enabled: options.forceDisabled ? false : input.enabled === true,
     exposeFlat: input.exposeFlat === true,
     ...(Array.isArray(input.protectedFields) ? { protectedFields: normalizeStringList(input.protectedFields) } : {}),
-    approvalPolicy: normalizeApprovalPolicy(input.approvalPolicy),
+    approvalPolicy: desktopControl ? "ask" : normalizeApprovalPolicy(input.approvalPolicy),
     readOnlyTools,
-    concurrencyMode: normalizeConcurrencyMode(input.concurrencyMode, transport),
+    disabledTools,
+    ...(desktopControl ? { desktopControl } : {}),
+    concurrencyMode: desktopControl ? "serialized" : normalizeConcurrencyMode(input.concurrencyMode, transport),
     timeoutMs: clampMcpBridgeTimeout(input.timeoutMs),
     ...(scope?.kind === "project" ? { scope } : {}),
     source: typeof input.source === "string" && input.source.trim() ? input.source.trim() : undefined,
@@ -554,7 +589,24 @@ function buildStdioEnvironment(extra?: Record<string, string>): Record<string, s
   return merged;
 }
 
-function normalizeBridgedTool(tool: UpstreamToolLike, readOnlyTools: readonly string[]): McpBridgedToolInfo {
+function isBridgeToolDisabled(config: McpBridgeServerConfig, name: string): boolean {
+  return config.desktopControl
+    ? classifyDesktopControlTool(name, config.disabledTools) === "disabled"
+    : config.disabledTools.includes(name);
+}
+
+function applyToolPolicy(config: McpBridgeServerConfig, tool: McpBridgedToolInfo): McpBridgedToolInfo {
+  const effectiveReadOnly = config.desktopControl
+    ? classifyDesktopControlTool(tool.name, config.disabledTools) === "observation"
+    : config.readOnlyTools.includes(tool.name) || (tool.readOnlyHint && tool.annotations?.destructiveHint !== true);
+  return {
+    ...tool,
+    effectiveReadOnly,
+    ...(config.desktopControl ? { annotations: { ...tool.annotations, readOnlyHint: effectiveReadOnly } } : {}),
+  };
+}
+
+function normalizeBridgedTool(tool: UpstreamToolLike): McpBridgedToolInfo {
   const annotations = tool.annotations
     ? {
         title: tool.annotations.title,
@@ -565,7 +617,6 @@ function normalizeBridgedTool(tool: UpstreamToolLike, readOnlyTools: readonly st
       }
     : undefined;
   const readOnlyHint = annotations?.readOnlyHint === true;
-  const whitelisted = readOnlyTools.includes(tool.name);
   const schema =
     tool.inputSchema && typeof tool.inputSchema === "object"
       ? { type: "object", ...tool.inputSchema }
@@ -577,7 +628,7 @@ function normalizeBridgedTool(tool: UpstreamToolLike, readOnlyTools: readonly st
     inputSchema: schema,
     annotations,
     readOnlyHint,
-    effectiveReadOnly: whitelisted || (readOnlyHint && annotations?.destructiveHint !== true),
+    effectiveReadOnly: readOnlyHint && annotations?.destructiveHint !== true,
   };
 }
 
@@ -1352,6 +1403,8 @@ export function buildDiscoveredEntryJson(
  * session approvals, serialized queues, and read-only local config discovery.
  */
 export class McpBridgeManager extends EventEmitter {
+  private readonly desktopControl: DesktopControl;
+  private readonly desktopWindowInspector?: DesktopWindowInspector;
   private readonly filePath: string;
   private readonly discoveryHomeDir: string;
   private readonly discoveryAppDataDir: string;
@@ -1373,6 +1426,8 @@ export class McpBridgeManager extends EventEmitter {
       path.join(this.discoveryHomeDir, "AppData", "Roaming");
     this.selfPort = options.selfPort;
     this.log = options.log;
+    this.desktopWindowInspector = options.desktopWindowInspector;
+    this.desktopControl = new DesktopControl(() => this.emit("state-changed"), options.desktopControlNow);
     this.load();
   }
 
@@ -1390,6 +1445,7 @@ export class McpBridgeManager extends EventEmitter {
         if (!isRecord(entry) || typeof entry.id !== "string") continue;
         try {
           const normalized = normalizeMcpBridgeServerConfig(entry, { id: entry.id });
+          this.logPolicyFallback(normalized, entry.approvalPolicy);
           this.servers.set(normalized.id, normalized);
           this.runtimes.set(normalized.id, createRuntime());
         } catch (err) {
@@ -1410,6 +1466,12 @@ export class McpBridgeManager extends EventEmitter {
       servers,
     };
     writeFileAtomic(this.filePath, JSON.stringify(payload, null, 2));
+  }
+
+  private logPolicyFallback(config: McpBridgeServerConfig, requested: unknown): void {
+    if (config.desktopControl && (requested === "auto" || requested === "read_auto_write_ask")) {
+      this.log?.("mcp_bridge.desktop_policy_fallback", { id: config.id, requested, effective: config.approvalPolicy });
+    }
   }
 
   private getRuntime(id: string): BridgeRuntime {
@@ -1438,7 +1500,13 @@ export class McpBridgeManager extends EventEmitter {
   }
 
   getToolInfo(serverId: string, toolName: string): McpBridgedToolInfo | undefined {
-    return this.runtimes.get(serverId)?.tools.find((tool) => tool.name === toolName);
+    const config = this.servers.get(serverId);
+    const tool = this.runtimes.get(serverId)?.tools.find(item => item.name === toolName);
+    return config && tool && !isBridgeToolDisabled(config, toolName) ? applyToolPolicy(config, tool) : undefined;
+  }
+
+  private availableTools(config: McpBridgeServerConfig, runtime: BridgeRuntime): McpBridgedToolInfo[] {
+    return runtime.tools.filter(tool => !isBridgeToolDisabled(config, tool.name));
   }
 
   listConfigs(): McpBridgeServerConfig[] {
@@ -1458,6 +1526,7 @@ export class McpBridgeManager extends EventEmitter {
     this.save([...this.servers.values(), normalized]);
     this.servers.set(normalized.id, normalized);
     this.runtimes.set(normalized.id, createRuntime());
+    this.logPolicyFallback(normalized, input.approvalPolicy);
     this.log?.("mcp_bridge.added", { id: normalized.id, transport: normalized.transport });
     this.emit("state-changed");
     return { ...normalized };
@@ -1472,6 +1541,7 @@ export class McpBridgeManager extends EventEmitter {
       id: existing.id,
       scope: hasScopePatch ? patch.scope : existing.scope,
       protectedFields: existing.protectedFields,
+      desktopControl: patch.desktopControl ?? existing.desktopControl,
       env: patch.env !== undefined ? mergeSecretRecordUpdate(existing.env, patch.env) : existing.env,
       headers:
         patch.headers !== undefined
@@ -1486,16 +1556,9 @@ export class McpBridgeManager extends EventEmitter {
     // A failed write must not move a live service across project boundaries.
     this.save([...this.servers.values()].map(config => config.id === id ? next : config));
     this.servers.set(id, next);
+    this.logPolicyFallback(next, patch.approvalPolicy);
 
     const runtime = this.getRuntime(id);
-    if (patch.readOnlyTools !== undefined) {
-      runtime.tools = runtime.tools.map((tool) => ({
-        ...tool,
-        effectiveReadOnly:
-          next.readOnlyTools.includes(tool.name) ||
-          (tool.readOnlyHint && tool.annotations?.destructiveHint !== true),
-      }));
-    }
 
     const connectionChanged =
       getScopeGroupKey(existing.scope) !== getScopeGroupKey(next.scope) ||
@@ -1510,9 +1573,10 @@ export class McpBridgeManager extends EventEmitter {
       existing.concurrencyMode !== next.concurrencyMode;
 
     const restart = connectionChanged || existing.enabled !== next.enabled;
-    if (restart || existing.approvalPolicy !== next.approvalPolicy ||
+    if (existing.desktopControl || next.desktopControl || restart || existing.approvalPolicy !== next.approvalPolicy ||
         existing.exposeFlat !== next.exposeFlat ||
-        JSON.stringify(existing.readOnlyTools) !== JSON.stringify(next.readOnlyTools)) {
+        JSON.stringify(existing.readOnlyTools) !== JSON.stringify(next.readOnlyTools) ||
+        JSON.stringify(existing.disabledTools) !== JSON.stringify(next.disabledTools)) {
       this.invalidateApprovals(id);
     }
     if (restart) {
@@ -1544,9 +1608,10 @@ export class McpBridgeManager extends EventEmitter {
 
   async setServerEnabled(id: string, enabled: boolean): Promise<void> {
     const config = this.requireServer(id);
-    config.enabled = Boolean(enabled);
-    config.updatedAt = Date.now();
-    this.save();
+    const next = { ...config, enabled: Boolean(enabled), updatedAt: Date.now() };
+    this.save([...this.servers.values()].map(item => item === config ? next : item));
+    Object.assign(config, next);
+    if (!config.enabled && config.desktopControl) this.desktopControl.invalidateServer(id);
     this.emit("state-changed");
 
     if (config.enabled) {
@@ -1575,11 +1640,15 @@ export class McpBridgeManager extends EventEmitter {
     }
 
     const now = Date.now();
+    const changed = new Set(targets);
+    this.save([...this.servers.values()].map(config => changed.has(config)
+      ? { ...config, enabled: targetEnabled, updatedAt: now }
+      : config));
     for (const config of targets) {
       config.enabled = targetEnabled;
       config.updatedAt = now;
+      if (!targetEnabled && config.desktopControl) this.desktopControl.invalidateServer(config.id);
     }
-    this.save();
     this.emit("state-changed");
 
     const failed: Array<{ id: string; error: string }> = [];
@@ -1615,13 +1684,124 @@ export class McpBridgeManager extends EventEmitter {
     const runtime = this.runtimes.get(id);
     if (runtime) runtime.approvalRevision = Symbol();
     this.sessionGrants.delete(id);
+    this.desktopControl.invalidateServer(id);
+  }
+
+  getDesktopPermissions() {
+    return {
+      ...this.desktopControl.snapshot(),
+      inspectionConfigured: Boolean(this.desktopWindowInspector),
+    };
+  }
+
+  setDesktopObservation(serverId: string, pairingId: string, enabled: boolean): boolean {
+    const service = this.servers.get(serverId);
+    if (this.closing || !service?.enabled || !service.desktopControl) return false;
+    if (enabled && !this.desktopWindowInspector) return false;
+    this.desktopControl.setObservation({ serverId, pairingId }, enabled);
+    return true;
+  }
+
+  revokeDesktopGrant(id: string): boolean {
+    return this.desktopControl.revoke(id);
+  }
+
+  retainDesktopPairings(pairings: ReadonlySet<string>): void {
+    this.desktopControl.retainPairings(pairings);
+  }
+
+  stopDesktopControl(): void {
+    this.desktopControl.stop();
+  }
+
+  get pendingDesktopDispatch(): Promise<void> | undefined {
+    return this.desktopControl.pendingDispatch;
+  }
+
+  async invokeDesktopTool(request: {
+    serverId: string;
+    tool: string;
+    args: Record<string, unknown>;
+    pairingId: string;
+    signal: AbortSignal;
+    isCurrentCaller: () => boolean;
+    approve: (operation: DesktopOperation, minutes: number, prepare: () => boolean) => Promise<DesktopApproval | undefined>;
+  }): Promise<DesktopCallOutcome> {
+    const { serverId, tool, args } = request;
+    const config = this.servers.get(serverId);
+    if (!config?.enabled || !config.desktopControl) return { block: "changed", forwarded: false };
+    const category = classifyDesktopControlTool(tool, config.disabledTools);
+    if (category === "disabled") return { block: "tool_disabled", forwarded: false };
+    const operation = category === "observation" ? "desktop_observe" : "desktop_control";
+    const revision = this.approvalRevision(serverId);
+    const minutes = config.desktopControl.defaultMinutes;
+    const validateConfig = () => {
+      const current = this.servers.get(serverId);
+      if (current && isBridgeToolDisabled(current, tool)) throw new DesktopControlBlock("tool_disabled");
+      if (this.closing || current !== config || !current.enabled ||
+          this.runtimes.get(serverId)?.approvalRevision !== revision) {
+        throw new DesktopControlBlock("changed");
+      }
+    };
+    const inspect = (stage: Parameters<DesktopWindowInspector>[0]["stage"]) =>
+      this.desktopWindowInspector?.({ stage, operation, serverId, tool, args });
+    const validateAdmission = (stage: Parameters<DesktopWindowInspector>[0]["stage"]) => {
+      validateConfig();
+      let inspection;
+      try {
+        inspection = inspect("before_enqueue");
+      } catch {
+        throw new DesktopControlBlock("unavailable", stage);
+      }
+      if (inspection instanceof Promise) void inspection.catch(() => undefined);
+      if (!inspection || !("approvalVisible" in inspection) || typeof inspection.approvalVisible !== "boolean") {
+        throw new DesktopControlBlock("unavailable", stage);
+      }
+      if (inspection.approvalVisible) throw new DesktopControlBlock("frozen", stage);
+    };
+    const outcome = await this.desktopControl.run({
+      ...request,
+      operation,
+      minutes,
+      validateAdmission,
+      validate: async (stage) => {
+        validateConfig();
+        let inspection;
+        try {
+          inspection = await inspect(stage);
+        } catch {
+          throw new DesktopControlBlock("unavailable", stage);
+        }
+        if (!inspection || typeof inspection.approvalVisible !== "boolean") throw new DesktopControlBlock("unavailable", stage);
+        guardDesktopWindow(inspection, args, operation === "desktop_control", stage, tool);
+      },
+      approve: (prepare) => request.approve(operation, minutes, prepare),
+      forward: async (signal, validateForward, beforeSend) => {
+        const runtime = this.getRuntime(serverId);
+        if (runtime.status !== "connected" || !runtime.client) await this.connectServer(serverId);
+        signal.throwIfAborted();
+        if (!runtime.tools.some(entry => entry.name === tool)) throw new DesktopControlBlock("changed");
+        return this.executeCallTool(serverId, config, runtime, tool, args, signal, {
+          validate: validateForward, commit: beforeSend,
+        });
+      },
+    });
+    const current = this.servers.get(serverId);
+    if (!outcome.forwarded && outcome.block === "changed" && current && isBridgeToolDisabled(current, tool)) {
+      return { ...outcome, block: "tool_disabled", blockDetail: undefined };
+    }
+    return outcome;
   }
 
   isToolSessionApproved(serverId: string, toolName: string, pairingId: string): boolean {
+    const config = this.servers.get(serverId);
+    if (!config || config.desktopControl || isBridgeToolDisabled(config, toolName)) return false;
     return this.sessionGrants.get(serverId)?.get(toolName)?.has(pairingId) ?? false;
   }
 
   grantToolSessionApproval(serverId: string, toolName: string, pairingId: string): void {
+    const config = this.servers.get(serverId);
+    if (!config || config.desktopControl || isBridgeToolDisabled(config, toolName)) return;
     const grants = this.sessionGrants.get(serverId) ?? new Map<string, Set<string>>();
     const owners = grants.get(toolName) ?? new Set<string>();
     owners.add(pairingId);
@@ -1631,8 +1811,13 @@ export class McpBridgeManager extends EventEmitter {
   }
 
   clearSessionGrants(serverId?: string): void {
-    if (serverId !== undefined) this.invalidateApprovals(serverId);
-    else for (const id of this.servers.keys()) this.invalidateApprovals(id);
+    if (serverId !== undefined) {
+      if (!this.servers.get(serverId)?.desktopControl) this.invalidateApprovals(serverId);
+    } else {
+      for (const config of this.servers.values()) {
+        if (!config.desktopControl) this.invalidateApprovals(config.id);
+      }
+    }
     this.emit("state-changed");
   }
 
@@ -1671,11 +1856,12 @@ export class McpBridgeManager extends EventEmitter {
   }
 
   async reconnectServer(id: string): Promise<void> {
-    this.requireServer(id);
+    const config = this.requireServer(id);
     const runtime = this.getRuntime(id);
     if (runtime.connectPromise) {
       return runtime.connectPromise;
     }
+    if (config.desktopControl) this.invalidateApprovals(id);
     const revision = runtime.approvalRevision;
     if (runtime.client || runtime.transport) {
       await this.disconnectRuntime(id, { clearTools: false, clearGrants: false });
@@ -1728,6 +1914,7 @@ export class McpBridgeManager extends EventEmitter {
           runtime.stdioTransport = undefined;
           runtime.status = "error";
           runtime.lastError = "上游连接已断开（进程退出或网络流关闭）";
+          if (config.desktopControl) this.invalidateApprovals(id);
           this.log?.("mcp_bridge.disconnected", { id, reason: runtime.lastError });
           this.emit("state-changed");
         };
@@ -1794,7 +1981,7 @@ export class McpBridgeManager extends EventEmitter {
       if (generation !== runtime.generation || this.closing || runtime.client !== client) {
         throw new McpBridgeError("上游连接已变更");
       }
-      for (const tool of page.tools) tools.push(normalizeBridgedTool(tool, config.readOnlyTools));
+      for (const tool of page.tools) tools.push(normalizeBridgedTool(tool));
       cursor = page.nextCursor;
       if (cursor && cursors.has(cursor)) throw new McpBridgeError("上游工具清单返回重复分页游标");
       if (cursor) cursors.add(cursor);
@@ -1906,7 +2093,7 @@ export class McpBridgeManager extends EventEmitter {
         return {
           ok: true,
           status: "connected",
-          toolsCount: runtime.tools.length,
+          toolsCount: this.availableTools(this.requireServer(id), runtime).length,
           stderrTail: [...runtime.stderrTail],
           latencyMs: Date.now() - started,
         };
@@ -1921,7 +2108,7 @@ export class McpBridgeManager extends EventEmitter {
         return {
           ok: false,
           status: "error",
-          toolsCount: runtime.tools.length,
+          toolsCount: this.availableTools(this.requireServer(id), runtime).length,
           error: runtime.lastError,
           stderrTail: [...runtime.stderrTail],
           latencyMs: Date.now() - started,
@@ -1937,7 +2124,7 @@ export class McpBridgeManager extends EventEmitter {
       return {
         ok: true,
         status: "connected",
-        toolsCount: runtime.tools.length,
+        toolsCount: this.availableTools(config, runtime).length,
         stderrTail: [...runtime.stderrTail],
         latencyMs: Date.now() - started,
       };
@@ -1945,7 +2132,7 @@ export class McpBridgeManager extends EventEmitter {
       return {
         ok: false,
         status: runtime.status,
-        toolsCount: runtime.tools.length,
+        toolsCount: this.servers.has(id) ? this.availableTools(this.requireServer(id), runtime).length : 0,
         error: runtime.lastError ?? (err as Error).message,
         stderrTail: [...runtime.stderrTail],
         latencyMs: Date.now() - started,
@@ -1967,6 +2154,7 @@ export class McpBridgeManager extends EventEmitter {
     assertAccess?: () => void
   ): Promise<CallToolResult> {
     signal?.throwIfAborted();
+    this.assertToolForwardable(serverId, toolName);
     this.assertCurrentApproval(serverId, revision);
     const config = this.requireServer(serverId);
     if (!config.enabled) {
@@ -1977,6 +2165,7 @@ export class McpBridgeManager extends EventEmitter {
       await this.connectServer(serverId);
     }
 
+    this.assertToolForwardable(serverId, toolName);
     this.assertCurrentApproval(serverId, revision);
     signal?.throwIfAborted();
     if (config.concurrencyMode === "parallel") {
@@ -2019,6 +2208,7 @@ export class McpBridgeManager extends EventEmitter {
 
     try {
       signal?.throwIfAborted();
+      this.assertToolForwardable(serverId, toolName);
       this.assertCurrentApproval(serverId, revision);
       if (!config.enabled) {
         throw new McpBridgeDisabledError(`桥接服务「${config.name}」已停用`);
@@ -2026,6 +2216,7 @@ export class McpBridgeManager extends EventEmitter {
       if (runtime.status !== "connected" || !runtime.client) {
         await this.connectServer(serverId);
       }
+      this.assertToolForwardable(serverId, toolName);
       this.assertCurrentApproval(serverId, revision);
       assertAccess?.();
       return await this.executeCallTool(serverId, config, runtime, toolName, args, signal);
@@ -2040,13 +2231,18 @@ export class McpBridgeManager extends EventEmitter {
     runtime: BridgeRuntime,
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    desktopSend?: { validate: () => Promise<void>; commit: () => void }
   ): Promise<CallToolResult> {
+    signal?.throwIfAborted();
+    if (desktopSend) await desktopSend.validate();
+    else this.assertToolForwardable(serverId, toolName);
     signal?.throwIfAborted();
     const client = runtime.client;
     if (!client || runtime.status !== "connected") {
       throw new McpBridgeError(`桥接服务「${config.name}」未处于已连接状态`);
     }
+    desktopSend?.commit();
     const controller = new AbortController();
     const cancel = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", cancel, { once: true });
@@ -2087,7 +2283,22 @@ export class McpBridgeManager extends EventEmitter {
    * Compute deterministic, collision-free flat tool names for all connected
    * servers with exposeFlat=true. Names stay within 64 chars for Gemini/OpenAI compatibility.
    */
-  collectFlatTools(reservedNames: ReadonlySet<string> = new Set()): FlatBridgedToolEntry[] {
+  assertToolForwardable(serverId: string, toolName: string): void {
+    const config = this.requireServer(serverId);
+    if (isBridgeToolDisabled(config, toolName)) {
+      throw new McpBridgeToolDisabledError(translate("zh-CN", "bridge.disabledTools.blocked", {
+        server: config.name, tool: toolName,
+      }));
+    }
+    if (config.desktopControl) {
+      throw new McpBridgeDesktopControlUnavailableError(translate("zh-CN", "bridge.desktop.unavailable"));
+    }
+  }
+
+  collectFlatTools(
+    reservedNames: ReadonlySet<string> = new Set(),
+    includeDisabled = false
+  ): FlatBridgedToolEntry[] {
     const used = new Set<string>(reservedNames);
     const entries: FlatBridgedToolEntry[] = [];
     for (const config of this.servers.values()) {
@@ -2098,7 +2309,19 @@ export class McpBridgeManager extends EventEmitter {
       for (const tool of runtime.tools) {
         const flatName = allocateFlatToolName(config.id, tool.name, used);
         used.add(flatName);
-        entries.push({ flatName, serverId: config.id, serverName: config.name, tool });
+        if (!includeDisabled && isBridgeToolDisabled(config, tool.name)) continue;
+        const policyTool = applyToolPolicy(config, tool);
+        // Expose effective read-only classification to clients like Gemini Web (read-only allowlists included),
+        // while keeping policyTool.readOnlyHint as the untouched upstream declaration.
+        entries.push({
+          flatName,
+          serverId: config.id,
+          serverName: config.name,
+          tool: {
+            ...policyTool,
+            annotations: { ...policyTool.annotations, readOnlyHint: policyTool.effectiveReadOnly },
+          },
+        });
       }
     }
     return entries;
@@ -2146,8 +2369,10 @@ export class McpBridgeManager extends EventEmitter {
         status: runtime.status,
         lastError: runtime.lastError,
         stderrTail: [...runtime.stderrTail],
-        tools: runtime.tools.map((tool) => ({
-          ...tool,
+        disabledTools: [...config.disabledTools],
+        ...(config.desktopControl ? { desktopControl: { ...config.desktopControl } } : {}),
+        tools: this.availableTools(config, runtime).map((tool) => ({
+          ...applyToolPolicy(config, tool),
           inputSchema: { ...tool.inputSchema },
         })),
         pid: runtime.stdioTransport?.pid ?? null,
@@ -2435,6 +2660,7 @@ export class McpBridgeManager extends EventEmitter {
 
   async closeAll(): Promise<void> {
     this.closing = true;
+    this.stopDesktopControl();
     const ids = [...this.servers.keys()];
     await Promise.all(
       ids.map((id) => this.disconnectRuntime(id, { clearTools: false, clearGrants: true }))

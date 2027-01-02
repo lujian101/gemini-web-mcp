@@ -1,3 +1,4 @@
+import { compressDesktopImages, type DesktopImageDecoder } from "./desktop-images.js";
 import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -45,11 +46,14 @@ import {
 } from "./skills.js";
 import {
   McpBridgeBusyError,
+  McpBridgeDesktopControlUnavailableError,
+  McpBridgeToolDisabledError,
   McpBridgeTimeoutError,
   buildMaskedArgsPreview,
   type FlatBridgedToolEntry,
   type McpBridgeManager,
 } from "./mcp-bridge.js";
+import type { DesktopPermission } from "./desktop-control.js";
 import {
   BRIDGE_STATUS_LABEL,
   assembleContext,
@@ -113,11 +117,14 @@ interface ActiveToolAudit {
   args?: Record<string, unknown>;
   entryIds: string[];
   argsPreview?: string;
+  hideDesktopPayload?: boolean;
   startedAt: number;
 }
 
 export interface HubMcpDeps {
+  desktopImageDecoder?: DesktopImageDecoder;
   pairingId?: string;
+  isCurrentDesktopCaller?: () => boolean;
   serverBaseUrl?: string;
   projectStore: ProjectStore;
   skillStore: SkillStore;
@@ -434,7 +441,13 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
           execution: unrecorded.isError ? "not_run" : "succeeded",
         });
       }
-      const summary = summarizeToolResult(result as Parameters<typeof summarizeToolResult>[0]);
+      const toolResult = result as Parameters<typeof summarizeToolResult>[0];
+      const summary = summarizeToolResult(audit.hideDesktopPayload ? {
+        isError: toolResult.isError,
+        content: toolResult.content?.map(item => item.type === "image"
+          ? { type: "image", mimeType: item.mimeType === "image/png" || item.mimeType === "image/jpeg" ? item.mimeType : undefined }
+          : { type: "text", text: askTranslator()("desktop.audit.payloadHidden") }),
+      } : toolResult);
       const recordPayload = deps.shouldRecordPayloadPreview?.() ?? true;
       deps.projectStore.attachActivityResult(audit.entryIds, {
         responsePreview: recordPayload ? summary.responsePreview : undefined,
@@ -563,6 +576,92 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
 
   const bridgeSubject = (serverId: string, toolName: string) => `${serverId} > ${toolName}`;
 
+  async function invokeManagedDesktopTool(
+    mcpBridge: McpBridgeManager, serverId: string, tool: string, args: Record<string, unknown>,
+    label: string, target: string, signal: AbortSignal, hasProjectAccess: () => boolean
+  ): Promise<CallToolResult> {
+    const t = askTranslator();
+    const result = await mcpBridge.invokeDesktopTool({
+      serverId, tool, args, signal, pairingId: deps.pairingId ?? "",
+      isCurrentCaller: () => hasProjectAccess() && deps.isCurrentDesktopCaller?.() === true,
+      approve: (operationType, desktopControlGrantMinutes, prepare) => withApprovalGate(async (askImmediate) => {
+        if (!prepare()) return undefined;
+        return askForApproval({
+          operationType, desktopControlGrantMinutes,
+          title: t(operationType === "desktop_observe" ? "approval.desktop.observe.badge" : "approval.desktop.control.badge"),
+          actionLabel: t("ask.bridge.actionLabel", { tool: label }),
+          detail: operationType === "desktop_control"
+            ? `${t("ask.bridge.detail.upstreamTool", { tool })}\n\n${t("approval.desktop.guardNotice")}`
+            : t("ask.bridge.detail.upstreamTool", { tool }),
+          targetPath: target, toolName: label, pairingTag: pairingTag(),
+          timeoutSeconds: deps.getApprovalTimeoutSeconds?.() ?? 15,
+          argsPreview: buildMaskedArgsPreview(args),
+        }, askImmediate);
+      }),
+    });
+    const { answer, used, issued, block, forwarded, failed } = result;
+    const approvalSource = block && !forwarded
+      ? `desktop_${block}`
+      : used ? used.kind === "timed" ? "desktop_control_timed" : "desktop_observe_session"
+        : answer?.decision ?? NOT_DECIDED;
+    const effect = (permission: DesktopPermission): ActivityEffect => permission.kind === "timed"
+      ? { kind: "timed", subject: serverId, minutes: permission.grant.minutes, expiresAt: permission.grant.expiresAt }
+      : { kind: "session", subject: serverId };
+    const decision: ActivityDecision = {
+      verdict: forwarded ? "allowed" : "denied",
+      ...(forwarded ? { effect: used ? effect(used) : { kind: "single" } } : {}),
+      ...(issued ? { issued: effect(issued) } : {}),
+      ...(answer ? { prompt: answer.prompt } : {}),
+      ...(block ? { desktopBlock: block } : {}),
+      ...(result.guardStage ? { desktopGuardStage: result.guardStage } : {}),
+    };
+    const upstream = result.result;
+    const baseSummary = block ? t(`desktop.audit.${block}`)
+      : failed || upstream?.isError ? t("desktop.audit.failed")
+        : upstream ? t("desktop.audit.succeeded")
+          : answer ? describePromptRefusalSummary(answer.decision, "desktop_control", resolvedAskLocale())
+            : t("desktop.audit.denied");
+    const summary = block === "protected" && result.blockDetail
+      ? `${baseSummary} [${t(`desktop.blockDetail.${result.blockDetail}`)}]`
+      : baseSummary;
+    recordAndEmit({
+      tool: label, operationType: "mcp_bridge", target, approvalSource,
+      waitMs: answer?.waitMs ?? 0, summary, decision,
+      status: block ? forwarded ? "error" : "blocked"
+        : failed || upstream?.isError ? "error" : upstream ? "allowed" : "denied",
+      execution: !forwarded ? "not_run" : block || failed ? "unknown" : upstream?.isError ? "failed" : "succeeded",
+    });
+    if (upstream && !block && !failed) {
+      return deps.desktopImageDecoder
+        ? compressDesktopImages(upstream, resolvedAskLocale(), deps.desktopImageDecoder)
+        : upstream;
+    }
+    const guidance = block === "protected"
+      ? result.blockDetail === "foreground_gemini" || result.blockDetail === "foreground_hub"
+        ? t("desktop.guidance.protectedForeground")
+        : t("desktop.guidance.protectedArgument")
+      : block === "frozen" ? t("desktop.guidance.frozen")
+        : block === "tool_disabled" ? t("desktop.guidance.toolDisabled")
+          : block ? t("desktop.guidance.notRetryOther")
+            : failed || upstream?.isError ? t("desktop.guidance.failed")
+              : t("desktop.guidance.denied");
+    // Non-forwarded safety blocks must read as "blocked" (never "disabled") so the model does not
+    // confuse a window guard with a disabled bridge and blindly retry, re-triggering web prompts.
+    return jsonTextResult({
+      status: block
+        ? forwarded ? "cancelled" : block === "tool_disabled" ? "disabled" : "blocked"
+        : failed ? "error" : "denied",
+      code: block ?? answer?.decision,
+      reason: summary,
+      serverId,
+      tool,
+      retryable: false,
+      ...(result.blockDetail ? { blockDetail: result.blockDetail } : {}),
+      ...(block === "protected" || block === "frozen" ? { approvalCannotOverride: true } : {}),
+      guidance,
+    }, true);
+  }
+
   async function invokeBridgedToolInner(
     serverId: string,
     toolName: string,
@@ -577,8 +676,13 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
     }
 
     const project = projectContext ? deps.projectStore.resolveBridgeContext(projectContext, owner) : undefined;
-    if (projectContext && !project) return invalidContext();
     const server = mcpBridge.getServerConfig(serverId);
+    const audit = toolAuditStorage.getStore();
+    if (server?.desktopControl && audit) {
+      audit.hideDesktopPayload = true;
+      audit.argsPreview = undefined;
+    }
+    if (projectContext && !project) return invalidContext();
     if (!server || !visibleInProject(server.scope, project)) {
       recordAndEmit({
         tool: invokedToolLabel,
@@ -594,6 +698,34 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
     }
 
     const target = `${server.name} (${server.id}) > ${toolName}`;
+    if (server.desktopControl) {
+      return invokeManagedDesktopTool(
+        mcpBridge, server.id, toolName, args, invokedToolLabel, target, signal,
+        () => !projectContext || deps.projectStore.resolveBridgeContext(projectContext, owner) === project
+      );
+    }
+    const isToolBlocked = (error: unknown): error is Error =>
+      error instanceof McpBridgeToolDisabledError || error instanceof McpBridgeDesktopControlUnavailableError;
+    const blockedTool = (reason: string, waitMs = 0, prompt?: ActivityDecision["prompt"]) => {
+      recordAndEmit({
+        tool: invokedToolLabel,
+        operationType: "mcp_bridge",
+        target,
+        status: "blocked",
+        approvalSource: "mcp_bridge_tool_blocked",
+        waitMs,
+        summary: reason,
+        decision: { verdict: "denied", ...(prompt ? { prompt } : {}) },
+        execution: "not_run",
+      });
+      return jsonTextResult({ status: "disabled", serverId: server.id, tool: toolName, reason }, true);
+    };
+    try {
+      mcpBridge.assertToolForwardable(server.id, toolName);
+    } catch (err) {
+      if (isToolBlocked(err)) return blockedTool(err.message);
+      throw err;
+    }
     if (!server.enabled) {
       recordAndEmit({
         tool: invokedToolLabel,
@@ -627,10 +759,12 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
     if (mcpBridge.getServerStatus(server.id) !== "connected" || !toolInfo) {
       try {
         await mcpBridge.connectServer(server.id);
+        mcpBridge.assertToolForwardable(server.id, toolName);
         mcpBridge.assertCurrentApproval(server.id, revision);
         assertAccess();
         toolInfo = mcpBridge.getToolInfo(server.id, toolName);
       } catch (err) {
+        if (isToolBlocked(err)) return blockedTool(err.message);
         const reason = (err as Error).message;
         recordAndEmit({
           tool: invokedToolLabel,
@@ -797,6 +931,7 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
     let forwarded = false;
     try {
       signal.throwIfAborted();
+      mcpBridge.assertToolForwardable(server.id, toolName);
       mcpBridge.assertCurrentApproval(server.id, revision);
       assertAccess();
       if (approvalSource === "allow_session" && !sessionGrantedInGate) {
@@ -843,6 +978,7 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
         ...(upstreamIsError ? { isError: true } : {}),
       };
     } catch (err) {
+      if (isToolBlocked(err)) return blockedTool(err.message, approvalWaitMs, decision.prompt);
       const isBusy = err instanceof McpBridgeBusyError;
       const isTimeout = err instanceof McpBridgeTimeoutError;
       const reason = (err as Error).message;
@@ -2397,7 +2533,7 @@ export function createHubMcpServer(deps: HubMcpDeps): McpServer {
       runWithToolAudit(request.params.name, request.params.arguments, async () => {
         const requestedName = request.params.name;
         const flatMatch = mcpBridge
-          ? resolveFlatEntries(mcpBridge).find((entry) => entry.flatName === requestedName)
+          ? mcpBridge.collectFlatTools(HUB_BUILTIN_TOOL_NAMES, true).find((entry) => entry.flatName === requestedName)
           : undefined;
         if (flatMatch) {
           return invokeBridgedToolInner(

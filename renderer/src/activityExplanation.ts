@@ -152,11 +152,29 @@ const redlineScope = (t: Translate) => t("activityExplain.redlineScope");
 const skillScope = (t: Translate) => t("activityExplain.skillScope");
 const thisCallOnly = (t: Translate) => t("activityExplain.thisCallOnly");
 
+const describeDesktopPermission: DetailRule = (entry, decision, locale) => {
+  const t = tr(locale);
+  const permission = decision?.issued ?? decision?.effect;
+  let scope = thisCallOnly(t);
+  if (permission?.kind === "timed") {
+    scope = t("desktop.audit.timedScope", {
+      service: permission.subject, minutes: permission.minutes, expiresAt: clock(permission.expiresAt, locale),
+    });
+  } else if (permission?.kind === "session") {
+    scope = t("desktop.audit.observeScope", { service: permission.subject });
+  }
+  return { basis: approvalSourceLabel(entry.approvalSource, locale), scope };
+};
+
 // Every source the MCP server records, in one place. Roots, expiry and anchors are filled in
 // from the recorded evidence, never looked up again from the grants that happen to exist now.
 // `cached`, `mcp_bridge_busy` and `mcp_bridge_error` only occur in records written by earlier
 // versions, so they carry a label and nothing else.
 const SOURCES: Record<string, SourceSpec> = {
+  desktop_control_timed: { kind: "grant_allow", detail: describeDesktopPermission },
+  desktop_observe_session: { kind: "grant_allow", detail: describeDesktopPermission },
+  allow_desktop_control_timed: { kind: "user_allow", detail: describeDesktopPermission },
+  allow_desktop_observe_session: { kind: "user_allow", detail: describeDesktopPermission },
   project_read_auto: {
     kind: "policy_allow",
     detail: (entry, decision, locale) => {
@@ -462,6 +480,13 @@ const SOURCES: Record<string, SourceSpec> = {
       };
     },
   },
+  mcp_bridge_tool_blocked: {
+    kind: "policy_deny",
+    detail: (entry, _decision, locale) => ({
+      basis: formatActivitySummary(entry.summary, locale),
+      scope: tr(locale)("activityExplain.source.mcp_bridge_tool_blocked.scope"),
+    }),
+  },
   skill_disabled: {
     kind: "policy_deny",
     detail: (_entry, _decision, locale) => {
@@ -490,6 +515,20 @@ const SOURCES: Record<string, SourceSpec> = {
 };
 
 const SOURCE_LABEL_KEYS: Record<string, TranslationKey> = {
+  desktop_control_timed: "desktop.audit.timed",
+  desktop_observe_session: "desktop.audit.observation",
+  allow_desktop_control_timed: "desktop.audit.issuedControl",
+  allow_desktop_observe_session: "desktop.audit.issuedObservation",
+  desktop_unavailable: "desktop.audit.unavailable",
+  desktop_frozen: "desktop.audit.frozen",
+  desktop_protected: "desktop.audit.protected",
+  desktop_changed: "desktop.audit.changed",
+  desktop_tool_disabled: "desktop.audit.tool_disabled",
+  desktop_revoked: "desktop.audit.revoked",
+  desktop_expired: "desktop.audit.expired",
+  desktop_stopped: "desktop.audit.stopped",
+  desktop_disconnected: "desktop.audit.disconnected",
+  desktop_cancelled: "desktop.audit.cancelled",
   project_read_auto: "activityExplain.source.project_read_auto.label",
   project_write_auto: "activityExplain.source.project_write_auto.label",
   mcp_bridge_auto: "activityExplain.source.mcp_bridge_auto.label",
@@ -515,6 +554,7 @@ const SOURCE_LABEL_KEYS: Record<string, TranslationKey> = {
   redline_custom: "activityExplain.source.redline_custom.label",
   project_policy: "activityExplain.source.project_policy.label",
   mcp_bridge_disabled: "activityExplain.source.mcp_bridge_disabled.label",
+  mcp_bridge_tool_blocked: "activityExplain.source.mcp_bridge_tool_blocked.label",
   skill_disabled: "activityExplain.source.skill_disabled.label",
   not_decided: "activityExplain.source.not_decided.label",
   cached: "activityExplain.source.cached.label",
@@ -569,6 +609,7 @@ function isInconsistentDeny(entry: ActivityEntry): boolean {
 
 function headlineOf(entry: ActivityEntry, locale: ResolvedLocale): string {
   const t = tr(locale);
+  if (entry.decision?.desktopBlock && entry.status === "blocked") return t("activityExplain.headline.policyDeny");
   const kind = SOURCES[entry.approvalSource]?.kind;
   // Guard against records written before invalid prompt options were normalized to prompt_error.
   if (isInconsistentDeny(entry)) return t("activityExplain.headline.rejected");
@@ -584,7 +625,7 @@ function headlineOf(entry: ActivityEntry, locale: ResolvedLocale): string {
     case "policy_deny":
       return t("activityExplain.headline.policyDeny");
     case "grant_allow":
-      return entry.approvalSource === "write_30m_cached"
+      return entry.approvalSource === "write_30m_cached" || entry.approvalSource === "desktop_control_timed"
         ? t("activityExplain.headline.timedGrant")
         : t("activityExplain.headline.existingGrant");
     case "user_allow":
@@ -630,7 +671,8 @@ function withReason(outcome: string, summary: string, locale: ResolvedLocale): s
 
 function resultText(entry: ActivityEntry, locale: ResolvedLocale): string {
   const t = tr(locale);
-  const summary = formatActivitySummary(entry.summary, locale);
+  const block = entry.decision?.desktopBlock;
+  const summary = block ? approvalSourceLabel(`desktop_${block}`, locale) : formatActivitySummary(entry.summary, locale);
   switch (entry.execution) {
     case "succeeded":
       return t("activityExplain.result.succeeded");
@@ -761,10 +803,7 @@ export function explainActivity(
       chosen &&
       chosen.id !== "deny" &&
       entry.decision?.verdict === "allowed" &&
-      (entry.approvalSource === "allow_once" ||
-        entry.approvalSource === "allow_session" ||
-        entry.approvalSource === "allow_forever" ||
-        entry.approvalSource === "allow_write_30m")
+      SOURCES[entry.approvalSource]?.kind === "user_allow"
     ) {
       basis = t("activityExplain.prompt.chosenBasis", { label: chosen.label });
     }
